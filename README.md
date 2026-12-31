@@ -1,84 +1,47 @@
-# VTEEN iOS — IPA cho vteen.shop
+# VTEEN iOS — App xem phim native cho vteen.shop
 
-App iOS native (SwiftUI + WKWebView) mở thẳng `https://vteen.shop`, build ra `.ipa` **unsigned** để ký bằng tài khoản Apple của người cài. Cùng dạng với BapPhim nhưng là app của mình, không phụ thuộc profile lạ.
+App iOS **native 100% (SwiftUI + AVPlayer + CryptoKit)**, không phải WebView wrapper.
+Dữ liệu được tải trực tiếp từ **Vault mã hóa AES-256-GCM** của `https://vteen.shop` và giải mã ngay trên máy bằng mật khẩu kho phim (khóa lưu trong Keychain).
 
-## Cây file
+## Tính năng chính
+
+- **Mở khóa kho phim (Vault):** Giải mã `data/vault/catalog.enc` và `data/vault/series/<slug>.enc` bằng `PBKDF2-SHA256` (150.000 vòng) + `AES-256-GCM` (tương thích byte-for-byte với `vteen-core.js`). Lưu khóa vào Keychain, chống dò mật khẩu (khóa 5 phút sau 5 lần sai).
+- **Trang chủ native:** Hero banner nổi bật, hàng **Tiếp tục xem** có thanh tiến độ, lọc theo thể loại (`Tất cả`, `Cổ trang`, `Hiện đại`), sắp xếp (`Phổ biến`, `Mới nhất`, `Đánh giá cao`, `Tên A–Z`), lưới poster cuộn mượt.
+- **Tìm kiếm native:** Tìm kiếm không dấu/có dấu theo tên phim và slug, lọc thể loại.
+- **Chi tiết phim:** Backdrop + poster, đánh giá, năm, thể loại, mô tả, nút **Yêu thích**, nút **Xem ngay / Tiếp tục tập X**, lưới tập phim có nhãn `TM` (Thuyết Minh) / `VS` (VietSub).
+- **Player native (`AVPlayerViewController`):** Phát trực tiếp `.m3u8` (HLS) / `.mp4` bằng hardware decoding, hỗ trợ AirPlay, Picture-in-Picture, nghe nền khi khóa màn hình, xoay ngang tự do, tự lưu & tiếp tục vị trí xem, chuyển nhanh tập trước/sau, đổi Server (SV1/SV2), tự động fallback sang SV2 nếu SV1 lỗi.
+- **Fallback embed:** Chỉ dùng `WKWebView` cho link YouTube hoặc host iframe bên thứ 3 (như `abysscdn.com`).
+- **Thư viện & Cài đặt:** Danh sách Yêu thích, Lịch sử xem, làm mới danh mục, xóa cache, khóa kho phim (đăng xuất).
+- **Widget màn hình chính:** Nút mở nhanh VTEEN qua `vteen://open`.
+
+## Cấu trúc mã nguồn
 
 ```
 ios/
-├── VTeen.xcodeproj/            # mở được trực tiếp bằng Xcode, có shared scheme cho CI
+├── VTeen.xcodeproj/            # Project Xcode (target iOS 15.0+, shared scheme cho CI)
 ├── VTeen/
-│   ├── VTeenApp.swift          # @main + AVAudioSession .playback (nghe khi khoá máy)
-│   ├── BrowserModel.swift      # state: progress, lỗi, back/forward, deep link vteen://
-│   ├── WebKitView.swift        # WKWebView + chính sách điều hướng + pull-to-refresh
-│   ├── RootView.swift          # progress bar, thanh điều hướng nổi, overlay mất mạng
-│   ├── Info.plist              # ATS web content, fullscreen, xoay ngang, scheme vteen://
-│   ├── PrivacyInfo.xcprivacy   # privacy manifest (bắt buộc từ iOS 17)
-│   └── Assets.xcassets/        # AppIcon 1024 (opaque), AccentColor, LaunchBackground
-├── VTeenWidgets/               # widget "Mở phim" (target phụ, xoá được nếu không cần)
-├── build-ipa.sh                # build local trên Mac → ios/build/VTeen-unsigned.ipa
+│   ├── VTeenApp.swift          # @main + AVAudioSession (.playback) + deep link
+│   ├── Models.swift            # MovieItem, SeriesDetail, Episode, VaultMeta, URLNormalizer
+│   ├── VaultService.swift      # PBKDF2-SHA256 + AES-256-GCM + Keychain + API client
+│   ├── AppStore.swift          # State trung tâm (catalog, favorites, history, playback)
+│   ├── Theme.swift             # Màu sắc, gradient, PosterImageView, MoviePosterCard
+│   ├── UnlockView.swift        # Màn hình mở khóa Vault
+│   ├── HomeView.swift          # Trang chủ (hero, tiếp tục xem, filter, grid)
+│   ├── SearchView.swift        # Tìm kiếm không dấu
+│   ├── LibraryView.swift       # Yêu thích + Lịch sử xem
+│   ├── MovieDetailView.swift   # Chi tiết phim & danh sách tập
+│   ├── PlayerView.swift        # AVPlayer native + fallback embed
+│   ├── SettingsView.swift      # Cài đặt, cache, khóa kho phim
+│   └── RootView.swift          # Splash / Unlock / TabView 4 tab
+├── VTeenWidgets/               # Widget "Mở phim"
 └── scripts/
-    ├── validate_project.py     # kiểm tra project.pbxproj: id, isa, thứ tự, file tồn tại
-    └── check_sources.py        # kiểm tra Swift/asset/plist/workflow khớp nhau
+    ├── validate_project.py     # Kiểm tra project.pbxproj
+    └── check_sources.py        # Kiểm tra cú pháp Swift & tương thích iOS 15
 ```
 
-## Những chỗ một WebView trần hay hỏng, và cách app xử lý
+## Build IPA (unsigned)
 
-| Triệu chứng | Nguyên nhân | Xử lý trong app |
-|---|---|---|
-| Bấm play không chạy | autoplay bị chặn | `mediaTypesRequiringUserActionForPlayback = []` + `allowsInlineMediaPlayback` |
-| Phim trong `<iframe>` không fullscreen | element fullscreen tắt mặc định | `preferences.isElementFullscreenEnabled = true` (iOS 15.4+) |
-| Trang trắng khi bấm link `target=_blank` | WebKit trả `nil` cho new window | `createWebViewWith` + `targetFrame == nil` → load tại chỗ |
-| Bấm link Facebook/Zalo bị kẹt | link ngoài load trong app | `linkActivated` + host lạ → mở Safari, app ở lại vteen.shop |
-| `magnet:` / `tel:` / `intent://` bị nuốt | scheme ngoài http | `UIApplication.open` |
-| Mất mạng = màn hình trắng | không có handler lỗi | overlay phân biệt mất mạng / timeout / DNS + nút THỬ LẠI |
-| Không có nút back | WebView không có UI | thanh nổi 4 nút (back, forward, reload/stop, home) + vuốt cạnh |
-| Tắt màn hình là tắt tiếng | thiếu background mode | `UIBackgroundModes: audio` + `AVAudioSession .playback` |
-| `alert()` của web bị bỏ qua | thiếu `WKUIDelegate` | implement alert + confirm |
-| Xoay ngang bị khoá | Info.plist thiếu orientation | portrait + 2 landscape (iPhone), đủ 4 (iPad) |
-| App bị Apple trả vì thiếu privacy manifest | iOS 17 bắt buộc | `PrivacyInfo.xcprivacy` khai báo UserDefaults + FileTimestamp |
+- **GitHub Actions:** Push lên `main` hoặc vào **Actions → Build IPA (unsigned) → Run workflow** → tải artifact **`VTeen-unsigned-ipa`**.
+- **Mac local:** `./ios/build-ipa.sh 1.0.0` → `ios/build/VTeen-unsigned.ipa`.
 
-## Build
-
-### Cách 1 — GitHub Actions (không cần Mac)
-
-Push `ios/**` lên repo → tab **Actions** → **Build IPA (unsigned)** → **Run workflow** (nhập version nếu muốn).
-Xong tải artifact `VTeen-unsigned-ipa` (giữ 30 ngày).
-
-### Cách 2 — Mac local
-
-```bash
-chmod +x ios/build-ipa.sh
-./ios/build-ipa.sh 1.0.0
-# → ios/build/VTeen-unsigned.ipa
-```
-
-Cả hai đường đều dùng chung bộ cờ: `CODE_SIGNING_ALLOWED=NO`, `ARCHS=arm64`, `CURRENT_PROJECT_VERSION` tăng theo build number.
-
-## Cài lên iPhone
-
-`.ipa` chưa ký — chọn một trong:
-
-1. **Sideloadly** (Windows/Mac): cắm máy, kéo `.ipa`, nhập Apple ID → Sign. Free = 7 ngày, tài khoản dev = 1 năm.
-2. **AltStore / SideStore**: thêm `.ipa` vào Apps, refresh tự động.
-3. **ESign / TrollStore** (iOS ≤ 17.0): import thẳng trên máy.
-4. **Xcode**: mở `ios/VTeen.xcodeproj`, chọn Team, Run vào máy — không cần IPA.
-
-Cài xong phải vào **Cài đặt → Cài đặt chung → VPN & Quản lý thiết bị** để tin cậy certificate, không thì app báo "Nhà phát triển không đáng tin cậy".
-
-## Tuỳ chỉnh
-
-- Đổi domain: `BrowserModel.homeURL` + `allowedHosts` (một chỗ duy nhất).
-- Đổi Bundle ID: `PRODUCT_BUNDLE_IDENTIFIER` của cả 2 target (`shop.vteen.app`, `shop.vteen.app.widget`).
-- Deep link có sẵn: `vteen://open`, `vteen://xem/<slug>`, `vteen://phim?…` → map sang path tương ứng trên web.
-- Bỏ widget: xoá target `VTeenWidgets` và `Embed App Extensions` trong Xcode, hoặc xoá mục trong `dependencies`.
-- Entitlements để trống: không cần capability trả phí, nên ký bằng Apple ID free vẫn chạy.
-
-## Kiểm tra trước khi build
-
-```bash
-python ios/scripts/validate_project.py   # project.pbxproj: id trùng/thiếu, file không tồn tại
-python ios/scripts/check_sources.py      # Swift cân bằng, browser.* tồn tại, asset/plist khớp
-```
-
-Hai script chạy được trên Windows, không cần Xcode — dùng để bắt lỗi project trước khi đẩy CI.
+Cài bằng **Sideloadly / AltStore / SideStore / ESign / TrollStore**.

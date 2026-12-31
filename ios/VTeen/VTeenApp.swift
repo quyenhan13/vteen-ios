@@ -1,16 +1,19 @@
-import SwiftUI
 import AVFoundation
+import SwiftUI
 
 @main
 struct VTeenApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var browser = BrowserModel()
+    @StateObject private var store = AppStore()
 
     var body: some Scene {
         WindowGroup {
-            RootView(browser: browser)
+            RootView()
+                .environmentObject(store)
                 .preferredColorScheme(.dark)
-                .onOpenURL { url in browser.handleDeepLink(url) }
+                .onOpenURL { url in
+                    store.handleDeepLink(url)
+                }
         }
     }
 }
