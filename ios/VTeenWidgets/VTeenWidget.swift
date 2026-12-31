@@ -28,6 +28,20 @@ private enum Brand {
     }
 }
 
+/// `tracking(_:)` is only available starting on iOS 16.0.
+private struct OptionalTracking: ViewModifier {
+    let amount: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.tracking(amount)
+        } else {
+            content
+        }
+    }
+}
+
 /// iOS 17 moved widget backgrounds to `containerBackground`; older systems still need an explicit one.
 private struct WidgetBackground: ViewModifier {
     @ViewBuilder
@@ -59,7 +73,7 @@ struct VTeenWidgetView: View {
                 Text("KHO PHIM TRỰC TUYẾN")
                     .font(.system(size: 9, weight: .semibold, design: .rounded))
                     .foregroundStyle(Brand.violet)
-                    .tracking(1.4)
+                    .modifier(OptionalTracking(amount: 1.4))
 
                 Spacer(minLength: 0)
 
