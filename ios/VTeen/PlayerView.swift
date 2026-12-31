@@ -18,6 +18,7 @@ struct PlayerView: View {
     @State private var playbackError: String?
     @State private var timeObserver: Any?
     @State private var lastSavedAt: Double = 0
+    @State private var isLandscapeLocked = false
 
     init(request: PlaybackRequest) {
         self.request = request
@@ -44,144 +45,174 @@ struct PlayerView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
 
-            if let server = activeServer {
-                if server.isDirectVideo {
-                    if let avPlayer = player {
-                        NativeAVPlayerController(player: avPlayer)
-                            .ignoresSafeArea()
+            VStack(spacing: 0) {
+                headerBar(compact: isLandscape)
+
+                ZStack {
+                    Color.black
+
+                    if let server = activeServer {
+                        if server.isDirectVideo {
+                            if let avPlayer = player {
+                                NativeAVPlayerController(player: avPlayer)
+                            } else {
+                                Color.black
+                            }
+                        } else {
+                            EmbedPlayerWebView(server: server)
+                        }
                     } else {
-                        Color.black.ignoresSafeArea()
+                        Text("Tập này chưa có nguồn phát.")
+                            .foregroundColor(.white)
                     }
-                } else {
-                    EmbedPlayerWebView(server: server)
-                        .ignoresSafeArea()
+
+                    if isBuffering && activeServer?.isDirectVideo == true {
+                        ProgressView()
+                            .scaleEffect(1.3)
+                            .tint(Theme.cyan)
+                            .allowsHitTesting(false)
+                    }
+
+                    if let err = playbackError {
+                        errorBanner(err)
+                    }
                 }
-            } else {
-                Text("Tập này chưa có nguồn phát.")
-                    .foregroundColor(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
             }
-
-            if isBuffering && activeServer?.isDirectVideo == true {
-                ProgressView()
-                    .scaleEffect(1.3)
-                    .tint(Theme.cyan)
-                    .allowsHitTesting(false)
-            }
-
-            if let err = playbackError {
-                errorBanner(err)
-            }
-
-            topOverlay
+            .background(Color.black.ignoresSafeArea())
         }
         .statusBar(hidden: true)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            AppDelegate.orientationLock = .allButUpsideDown
             startPlayback(seekTo: request.startTime)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            OrientationManager.rotate(to: .portrait)
+            // Restore free rotation briefly after returning to portrait
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                AppDelegate.orientationLock = .allButUpsideDown
+            }
             saveCurrentProgress()
             tearDownPlayer()
         }
     }
 
-    // MARK: - Top Overlay Controls
+    // MARK: - Dedicated Header Bar (never overlaps AVPlayerViewController controls)
 
-    private var topOverlay: some View {
-        VStack {
-            HStack(spacing: 12) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Color.black.opacity(0.62), in: Circle())
-                }
+    private func headerBar(compact: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(request.series.seriesName)
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Text("Tập \(currentEpisode.episode)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Theme.cyan)
-                }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(request.series.seriesName)
+                    .font(.system(size: compact ? 13 : 14, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text("Tập \(currentEpisode.episode)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Theme.cyan)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer(minLength: 0)
-
-                if servers.count > 1 {
-                    Menu {
-                        ForEach(Array(servers.enumerated()), id: \.offset) { idx, srv in
-                            Button {
-                                switchServer(to: idx)
-                            } label: {
-                                if idx == serverIndex {
-                                    Label(srv.label, systemImage: "checkmark")
-                                } else {
-                                    Text(srv.label)
-                                }
+            if servers.count > 1 {
+                Menu {
+                    ForEach(Array(servers.enumerated()), id: \.offset) { idx, srv in
+                        Button {
+                            switchServer(to: idx)
+                        } label: {
+                            if idx == serverIndex {
+                                Label(srv.label, systemImage: "checkmark")
+                            } else {
+                                Text(srv.label)
                             }
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "server.rack")
-                                .font(.system(size: 12))
-                            Text(activeServer?.label ?? "SV")
-                                .font(.system(size: 11, weight: .bold))
-                                .lineLimit(1)
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(Color.black.opacity(0.65), in: Capsule())
                     }
-                }
-
-                if let idx = currentEpisodeIndex {
-                    HStack(spacing: 6) {
-                        Button {
-                            if idx > 0 { switchEpisode(to: sortedEpisodes[idx - 1]) }
-                        } label: {
-                            Image(systemName: "backward.end.fill")
-                                .font(.system(size: 13))
-                                .foregroundColor(idx > 0 ? .white : .white.opacity(0.3))
-                                .frame(width: 32, height: 32)
-                                .background(Color.black.opacity(0.62), in: Circle())
-                        }
-                        .disabled(idx <= 0)
-
-                        Button {
-                            if idx + 1 < sortedEpisodes.count { switchEpisode(to: sortedEpisodes[idx + 1]) }
-                        } label: {
-                            Image(systemName: "forward.end.fill")
-                                .font(.system(size: 13))
-                                .foregroundColor(idx + 1 < sortedEpisodes.count ? .white : .white.opacity(0.3))
-                                .frame(width: 32, height: 32)
-                                .background(Color.black.opacity(0.62), in: Circle())
-                        }
-                        .disabled(idx + 1 >= sortedEpisodes.count)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 11))
+                        Text(compactServerLabel(activeServer?.label ?? "SV"))
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
                     }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.14), in: Capsule())
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .background(
-                LinearGradient(
-                    colors: [Color.black.opacity(0.75), Color.clear],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
 
-            Spacer()
+            if let idx = currentEpisodeIndex {
+                Button {
+                    if idx > 0 { switchEpisode(to: sortedEpisodes[idx - 1]) }
+                } label: {
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(idx > 0 ? .white : .white.opacity(0.28))
+                        .frame(width: 30, height: 30)
+                        .background(Color.white.opacity(0.1), in: Circle())
+                }
+                .disabled(idx <= 0)
+
+                Button {
+                    if idx + 1 < sortedEpisodes.count { switchEpisode(to: sortedEpisodes[idx + 1]) }
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(idx + 1 < sortedEpisodes.count ? .white : .white.opacity(0.28))
+                        .frame(width: 30, height: 30)
+                        .background(Color.white.opacity(0.1), in: Circle())
+                }
+                .disabled(idx + 1 >= sortedEpisodes.count)
+            }
+
+            Button {
+                toggleOrientation()
+            } label: {
+                Image(systemName: isLandscapeLocked ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.black)
+                    .frame(width: 32, height: 32)
+                    .background(Theme.cyanGradient, in: Circle())
+            }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, compact ? 6 : 10)
+        .background(Color(red: 0.05, green: 0.05, blue: 0.08))
+    }
+
+    private func toggleOrientation() {
+        isLandscapeLocked.toggle()
+        if isLandscapeLocked {
+            OrientationManager.rotate(to: .landscapeRight)
+        } else {
+            OrientationManager.rotate(to: .portrait)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                AppDelegate.orientationLock = .allButUpsideDown
+            }
+        }
+    }
+
+    private func compactServerLabel(_ raw: String) -> String {
+        let upper = raw.uppercased()
+        if upper.contains("THUY") { return "TM" }
+        if upper.contains("VIET") { return "VS" }
+        if upper.contains("LỒNG") || upper.contains("LONG") { return "LT" }
+        return String(upper.prefix(6))
     }
 
     private func errorBanner(_ message: String) -> some View {
