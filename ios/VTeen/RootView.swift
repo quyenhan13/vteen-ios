@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     @EnvironmentObject private var store: AppStore
+    @StateObject private var updateChecker = UpdateChecker()
 
     var body: some View {
         Group {
@@ -14,12 +15,31 @@ struct RootView: View {
                 mainTabs
             }
         }
+        .environmentObject(updateChecker)
         .fullScreenCover(item: $store.activePlayback) { request in
             PlayerView(request: request)
                 .environmentObject(store)
         }
+        .alert(
+            "Có bản cập nhật mới",
+            isPresented: Binding(
+                get: { updateChecker.availableUpdate != nil },
+                set: { if !$0 { updateChecker.availableUpdate = nil } }
+            ),
+            presenting: updateChecker.availableUpdate
+        ) { update in
+            Button("Tải ngay") {
+                if let url = URL(string: update.downloadURL) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("Để sau", role: .cancel) {}
+        } message: { update in
+            Text("VTEEN v\(update.version) (build \(update.build))\n\(update.releaseNotes ?? "Đã có bản nâng cấp mới trên GitHub Releases.")")
+        }
         .task {
             await store.bootstrap()
+            await updateChecker.check(silent: true)
         }
     }
 

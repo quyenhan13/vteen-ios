@@ -4,21 +4,36 @@ import SwiftUI
 import UIKit
 import WebKit
 
+/// Unified custom cinema player (single control layer over bare AVPlayerLayer).
+/// Features: smooth chaseTime scrubbing, double-tap ±10s, buffer bar, speed picker,
+/// AirPlay, PiP, aspect Fill/Fit, quick episode drawer, server switcher, and rotation toggle.
 struct PlayerView: View {
     let request: PlaybackRequest
 
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
+    @StateObject private var engine = PlayerEngine()
+
     @State private var currentEpisode: Episode
     @State private var serverIndex: Int
-    @State private var player: AVPlayer?
-    @State private var statusObserver: NSKeyValueObservation?
-    @State private var isBuffering = true
-    @State private var playbackError: String?
-    @State private var timeObserver: Any?
-    @State private var lastSavedAt: Double = 0
+    @State private var showControls = true
+    @State private var hideWorkItem: DispatchWorkItem?
     @State private var isLandscapeLocked = false
+    @State private var showEpisodeSheet = false
+
+    // Double-tap seek feedback
+    @State private var skipFeedbackSide: Int = 0 // -1 left, +1 right
+    @State private var skipFeedbackAmount = 0
+    @State private var skipFeedbackWorkItem: DispatchWorkItem?
+
+    // Scrubbing UI state (kept local so AVPlayer never thrashes)
+    @State private var isScrubbing = false
+    @State private var scrubPosition: Double = 0
+    @State private var lastPersistedTime: Double = 0
+    @State private var autoFallbackUsed = false
+
+    private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     init(request: PlaybackRequest) {
         self.request = request
@@ -48,64 +63,128 @@ struct PlayerView: View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
 
-            VStack(spacing: 0) {
-                headerBar(compact: isLandscape)
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-                ZStack {
-                    Color.black
-
-                    if let server = activeServer {
-                        if server.isDirectVideo {
-                            if let avPlayer = player {
-                                NativeAVPlayerController(player: avPlayer)
-                            } else {
-                                Color.black
-                            }
-                        } else {
-                            EmbedPlayerWebView(server: server)
-                        }
+                if let server = activeServer {
+                    if server.isDirectVideo {
+                        directVideoLayer(geo: geo, isLandscape: isLandscape)
                     } else {
-                        Text("Tập này chưa có nguồn phát.")
-                            .foregroundColor(.white)
+                        embedFallbackLayer(server: server, isLandscape: isLandscape)
                     }
-
-                    if isBuffering && activeServer?.isDirectVideo == true {
-                        ProgressView()
-                            .scaleEffect(1.3)
-                            .tint(Theme.cyan)
-                            .allowsHitTesting(false)
-                    }
-
-                    if let err = playbackError {
-                        errorBanner(err)
-                    }
+                } else {
+                    emptySourceState
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
             }
-            .background(Color.black.ignoresSafeArea())
         }
         .statusBar(hidden: true)
+        .sheet(isPresented: $showEpisodeSheet) {
+            episodeDrawer
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             AppDelegate.orientationLock = .allButUpsideDown
-            startPlayback(seekTo: request.startTime)
+            configureEngineCallbacks()
+            loadActiveServer(resumeAt: request.startTime)
+            scheduleAutoHide()
         }
         .onDisappear {
+            hideWorkItem?.cancel()
+            skipFeedbackWorkItem?.cancel()
             UIApplication.shared.isIdleTimerDisabled = false
+            saveProgressNow()
+            engine.stop()
             OrientationManager.rotate(to: .portrait)
-            // Restore free rotation briefly after returning to portrait
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 AppDelegate.orientationLock = .allButUpsideDown
             }
-            saveCurrentProgress()
-            tearDownPlayer()
+        }
+        .onReceive(engine.$currentTime) { time in
+            guard !isScrubbing, engine.isPlaying else { return }
+            // Throttle UserDefaults writes to once every 15s to prevent UI stutter
+            if abs(time - lastPersistedTime) >= 15 {
+                lastPersistedTime = time
+                store.recordProgress(
+                    series: request.series,
+                    episode: currentEpisode,
+                    position: time,
+                    duration: engine.duration
+                )
+            }
         }
     }
 
-    // MARK: - Dedicated Header Bar (never overlaps AVPlayerViewController controls)
+    // MARK: - Direct HLS / MP4 Unified Layer
 
-    private func headerBar(compact: Bool) -> some View {
+    private func directVideoLayer(geo: GeometryProxy, isLandscape: Bool) -> some View {
+        ZStack {
+            PlayerSurfaceView(engine: engine)
+                .ignoresSafeArea()
+
+            // Tap & Double-tap gesture surface
+            HStack(spacing: 0) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { triggerDoubleTapSkip(delta: -10) }
+                    .onTapGesture(count: 1) { toggleControls() }
+
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { triggerDoubleTapSkip(delta: 10) }
+                    .onTapGesture(count: 1) { toggleControls() }
+            }
+            .ignoresSafeArea()
+
+            // Double-tap ripple indicator
+            if skipFeedbackSide != 0 {
+                HStack {
+                    if skipFeedbackSide > 0 { Spacer() }
+                    VStack(spacing: 6) {
+                        Image(systemName: skipFeedbackSide < 0 ? "gobackward.10" : "goforward.10")
+                            .font(.system(size: 32, weight: .bold))
+                        Text("\(skipFeedbackSide < 0 ? "-" : "+")\(abs(skipFeedbackAmount))s")
+                            .font(.system(size: 13, weight: .heavy))
+                    }
+                    .foregroundColor(.white)
+                    .padding(22)
+                    .background(Color.black.opacity(0.62), in: Circle())
+                    .padding(.horizontal, 48)
+                    if skipFeedbackSide < 0 { Spacer() }
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            // Unified custom controls overlay
+            if showControls || engine.errorMessage != nil {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
+                VStack(spacing: 0) {
+                    topBar(isLandscape: isLandscape)
+                    Spacer()
+                    if let err = engine.errorMessage {
+                        errorBanner(err)
+                    } else {
+                        centerTransport
+                    }
+                    Spacer()
+                    bottomBar(isLandscape: isLandscape)
+                }
+                .transition(.opacity)
+            } else if engine.isBuffering {
+                ProgressView()
+                    .scaleEffect(1.3)
+                    .tint(Theme.cyan)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    // MARK: - Top Bar
+
+    private func topBar(isLandscape: Bool) -> some View {
         HStack(spacing: 10) {
             Button {
                 dismiss()
@@ -113,13 +192,13 @@ struct PlayerView: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundColor(.white)
-                    .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.12), in: Circle())
+                    .frame(width: 36, height: 36)
+                    .background(Color.black.opacity(0.5), in: Circle())
             }
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(request.series.seriesName)
-                    .font(.system(size: compact ? 13 : 14, weight: .bold))
+                    .font(.system(size: isLandscape ? 14 : 15, weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)
                 Text("Tập \(currentEpisode.episode)")
@@ -128,6 +207,7 @@ struct PlayerView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            // Server switcher
             if servers.count > 1 {
                 Menu {
                     ForEach(Array(servers.enumerated()), id: \.offset) { idx, srv in
@@ -142,77 +222,350 @@ struct PlayerView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 11))
-                        Text(compactServerLabel(activeServer?.label ?? "SV"))
-                            .font(.system(size: 11, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.14), in: Capsule())
+                    pillButton(icon: "server.rack", title: compactServerLabel(activeServer?.label ?? "SV"))
                 }
             }
 
-            if let idx = currentEpisodeIndex {
-                Button {
-                    if idx > 0 { switchEpisode(to: sortedEpisodes[idx - 1]) }
-                } label: {
-                    Image(systemName: "backward.end.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(idx > 0 ? .white : .white.opacity(0.28))
-                        .frame(width: 30, height: 30)
-                        .background(Color.white.opacity(0.1), in: Circle())
+            // Playback speed
+            Menu {
+                ForEach(rates, id: \.self) { rate in
+                    Button {
+                        engine.setRate(rate)
+                        scheduleAutoHide()
+                    } label: {
+                        if engine.playbackRate == rate {
+                            Label(formatRate(rate), systemImage: "checkmark")
+                        } else {
+                            Text(formatRate(rate))
+                        }
+                    }
                 }
-                .disabled(idx <= 0)
+            } label: {
+                pillButton(icon: nil, title: formatRate(engine.playbackRate))
+            }
 
+            // Aspect Fill / Fit
+            Button {
+                engine.toggleVideoGravity()
+                scheduleAutoHide()
+            } label: {
+                Image(systemName: engine.videoGravity == .resizeAspect ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.black.opacity(0.5), in: Circle())
+            }
+
+            // PiP button
+            if engine.isPiPPossible {
                 Button {
-                    if idx + 1 < sortedEpisodes.count { switchEpisode(to: sortedEpisodes[idx + 1]) }
+                    engine.togglePiP()
                 } label: {
-                    Image(systemName: "forward.end.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(idx + 1 < sortedEpisodes.count ? .white : .white.opacity(0.28))
-                        .frame(width: 30, height: 30)
-                        .background(Color.white.opacity(0.1), in: Circle())
+                    Image(systemName: engine.isPiPActive ? "pip.exit" : "pip.enter")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.black.opacity(0.5), in: Circle())
                 }
-                .disabled(idx + 1 >= sortedEpisodes.count)
+            }
+
+            // Native AirPlay picker
+            AirPlayButtonView()
+                .frame(width: 34, height: 34)
+                .background(Color.black.opacity(0.5), in: Circle())
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, isLandscape ? 10 : 12)
+        .padding(.bottom, 16)
+        .background(
+            LinearGradient(
+                colors: [Color.black.opacity(0.78), Color.clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+    }
+
+    // MARK: - Center Transport
+
+    private var centerTransport: some View {
+        HStack(spacing: 42) {
+            Button {
+                engine.skip(by: -10)
+                scheduleAutoHide()
+            } label: {
+                Image(systemName: "gobackward.10")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 54, height: 54)
+                    .background(Color.black.opacity(0.45), in: Circle())
             }
 
             Button {
-                toggleOrientation()
+                engine.togglePlayPause()
+                scheduleAutoHide()
             } label: {
-                Image(systemName: isLandscapeLocked ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 13, weight: .bold))
+                ZStack {
+                    Circle()
+                        .fill(Color.black.opacity(0.55))
+                        .frame(width: 74, height: 74)
+                        .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+
+                    if engine.isBuffering {
+                        ProgressView()
+                            .scaleEffect(1.3)
+                            .tint(Theme.cyan)
+                    } else {
+                        Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 30, weight: .bold))
+                            .foregroundColor(.white)
+                            .offset(x: engine.isPlaying ? 0 : 2)
+                    }
+                }
+            }
+
+            Button {
+                engine.skip(by: 10)
+                scheduleAutoHide()
+            } label: {
+                Image(systemName: "goforward.10")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 54, height: 54)
+                    .background(Color.black.opacity(0.45), in: Circle())
+            }
+        }
+    }
+
+    // MARK: - Bottom Bar (Smooth Scrubber + Episode Controls + Fullscreen Rotate)
+
+    private func bottomBar(isLandscape: Bool) -> some View {
+        let displayTime = isScrubbing ? scrubPosition : engine.currentTime
+        let total = max(engine.duration, 0)
+        let remaining = max(total - displayTime, 0)
+
+        return VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Text(formatTime(displayTime))
+                    .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                    .foregroundColor(.white)
+                    .frame(minWidth: 44, alignment: .leading)
+
+                SmoothScrubber(
+                    value: displayTime,
+                    buffered: engine.bufferedTime,
+                    duration: total,
+                    onEditingChanged: { editing, newValue in
+                        if editing {
+                            if !isScrubbing {
+                                isScrubbing = true
+                                engine.beginScrubbing()
+                                hideWorkItem?.cancel()
+                            }
+                            scrubPosition = newValue
+                            engine.scrub(to: newValue)
+                        } else {
+                            isScrubbing = false
+                            scrubPosition = newValue
+                            engine.endScrubbing(at: newValue)
+                            scheduleAutoHide()
+                        }
+                    }
+                )
+                .frame(height: 28)
+
+                Text(total > 0 ? "-\(formatTime(remaining))" : "--:--")
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.75))
+                    .frame(minWidth: 48, alignment: .trailing)
+            }
+
+            HStack(spacing: 14) {
+                // Quick episode list drawer
+                Button {
+                    hideWorkItem?.cancel()
+                    showEpisodeSheet = true
+                } label: {
+                    pillButton(icon: "list.bullet", title: "Tập (\(sortedEpisodes.count))")
+                }
+
+                Spacer(minLength: 0)
+
+                if let idx = currentEpisodeIndex {
+                    Button {
+                        if idx > 0 { switchEpisode(to: sortedEpisodes[idx - 1]) }
+                    } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.system(size: 15))
+                            .foregroundColor(idx > 0 ? .white : .white.opacity(0.3))
+                            .frame(width: 34, height: 34)
+                    }
+                    .disabled(idx <= 0)
+
+                    Button {
+                        if idx + 1 < sortedEpisodes.count { switchEpisode(to: sortedEpisodes[idx + 1]) }
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 15))
+                            .foregroundColor(idx + 1 < sortedEpisodes.count ? .white : .white.opacity(0.3))
+                            .frame(width: 34, height: 34)
+                    }
+                    .disabled(idx + 1 >= sortedEpisodes.count)
+                }
+
+                // Rotate landscape / portrait button (works even with Rotation Lock ON)
+                Button {
+                    toggleOrientation()
+                    scheduleAutoHide()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isLandscape ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
+                            .font(.system(size: 13, weight: .bold))
+                        Text(isLandscape ? "Dọc" : "Xoay full")
+                            .font(.system(size: 11.5, weight: .bold))
+                    }
                     .foregroundColor(.black)
-                    .frame(width: 32, height: 32)
-                    .background(Theme.cyanGradient, in: Circle())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Theme.cyanGradient, in: Capsule())
+                }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, compact ? 6 : 10)
-        .background(Color(red: 0.05, green: 0.05, blue: 0.08))
+        .padding(.horizontal, 16)
+        .padding(.top, 18)
+        .padding(.bottom, isLandscape ? 12 : 20)
+        .background(
+            LinearGradient(
+                colors: [Color.clear, Color.black.opacity(0.84)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 
-    private func toggleOrientation() {
-        isLandscapeLocked.toggle()
-        if isLandscapeLocked {
-            OrientationManager.rotate(to: .landscapeRight)
-        } else {
-            OrientationManager.rotate(to: .portrait)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                AppDelegate.orientationLock = .allButUpsideDown
+    // MARK: - Embed fallback (YouTube / third-party hosts only)
+
+    private func embedFallbackLayer(server: StreamServer, isLandscape: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(request.series.seriesName)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text("Tập \(currentEpisode.episode) • \(server.label)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.cyan)
+                }
+                Spacer()
+                if servers.count > 1 {
+                    Menu {
+                        ForEach(Array(servers.enumerated()), id: \.offset) { idx, srv in
+                            Button { switchServer(to: idx) } label: {
+                                if idx == serverIndex { Label(srv.label, systemImage: "checkmark") } else { Text(srv.label) }
+                            }
+                        }
+                    } label: {
+                        pillButton(icon: "server.rack", title: compactServerLabel(server.label))
+                    }
+                }
+                Button { toggleOrientation() } label: {
+                    Image(systemName: isLandscape ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.black)
+                        .frame(width: 32, height: 32)
+                        .background(Theme.cyanGradient, in: Circle())
+                }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, isLandscape ? 6 : 10)
+            .background(Color(red: 0.05, green: 0.05, blue: 0.08))
+
+            EmbedPlayerWebView(server: server)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func compactServerLabel(_ raw: String) -> String {
-        let upper = raw.uppercased()
-        if upper.contains("THUY") { return "TM" }
-        if upper.contains("VIET") { return "VS" }
-        if upper.contains("LỒNG") || upper.contains("LONG") { return "LT" }
-        return String(upper.prefix(6))
+    // MARK: - Episode Picker Drawer
+
+    private var episodeDrawer: some View {
+        NavigationView {
+            ZStack {
+                Theme.background.ignoresSafeArea()
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 76, maximum: 108), spacing: 10)], spacing: 10) {
+                        ForEach(sortedEpisodes) { ep in
+                            let active = ep.id == currentEpisode.id
+                            Button {
+                                showEpisodeSheet = false
+                                if !active {
+                                    switchEpisode(to: ep)
+                                }
+                            } label: {
+                                Text("Tập \(ep.episode)")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(active ? .black : .white)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(
+                                        Group {
+                                            if active {
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.cyanGradient)
+                                            } else {
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Theme.surface)
+                                            }
+                                        }
+                                    )
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Chọn tập")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Đóng") { showEpisodeSheet = false }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Helper UI
+
+    private func pillButton(icon: String?, title: String) -> some View {
+        HStack(spacing: 5) {
+            if let icon = icon {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            Text(title)
+                .font(.system(size: 11.5, weight: .bold))
+                .lineLimit(1)
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .background(Color.black.opacity(0.52), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    private var emptySourceState: some View {
+        VStack(spacing: 14) {
+            Text("Tập này chưa có nguồn phát.")
+                .foregroundColor(.white)
+            Button("Đóng") { dismiss() }
+                .foregroundColor(Theme.cyan)
+        }
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -224,7 +577,7 @@ struct PlayerView: View {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(.white)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
+                .padding(.horizontal, 24)
 
             HStack(spacing: 12) {
                 if servers.count > 1 {
@@ -240,7 +593,7 @@ struct PlayerView: View {
                     }
                 }
                 Button {
-                    startPlayback(seekTo: 0)
+                    loadActiveServer(resumeAt: engine.currentTime)
                 } label: {
                     Text("Thử lại")
                         .font(.system(size: 13, weight: .bold))
@@ -251,137 +604,253 @@ struct PlayerView: View {
                 }
             }
         }
-        .padding(24)
-        .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(22)
+        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    // MARK: - Player lifecycle
+    // MARK: - Actions & lifecycle
+
+    private func configureEngineCallbacks() {
+        engine.onItemFailed = { [self] in
+            if !autoFallbackUsed && servers.count > 1 {
+                autoFallbackUsed = true
+                let nextIdx = (serverIndex + 1) % servers.count
+                serverIndex = nextIdx
+                loadActiveServer(resumeAt: engine.currentTime)
+            }
+        }
+        engine.onDidFinishPlaying = { [self] in
+            if let idx = currentEpisodeIndex, idx + 1 < sortedEpisodes.count {
+                switchEpisode(to: sortedEpisodes[idx + 1])
+            } else {
+                showControls = true
+            }
+        }
+    }
+
+    private func loadActiveServer(resumeAt: Double) {
+        guard let server = activeServer else { return }
+        if server.isDirectVideo {
+            engine.load(url: server.url, resumeAt: resumeAt)
+        } else {
+            engine.stop()
+            store.recordProgress(series: request.series, episode: currentEpisode, position: 0, duration: 0)
+        }
+    }
 
     private func switchEpisode(to episode: Episode) {
-        saveCurrentProgress()
+        saveProgressNow()
         currentEpisode = episode
         serverIndex = 0
-        startPlayback(seekTo: 0)
+        autoFallbackUsed = false
+        lastPersistedTime = 0
+        loadActiveServer(resumeAt: 0)
+        scheduleAutoHide()
     }
 
     private func switchServer(to index: Int) {
-        let resume = player?.currentTime().seconds ?? 0
+        let resume = engine.currentTime
         serverIndex = index
-        startPlayback(seekTo: resume.isFinite && resume > 0 ? resume : 0)
+        autoFallbackUsed = true
+        loadActiveServer(resumeAt: resume)
+        scheduleAutoHide()
     }
 
-    private func startPlayback(seekTo startTime: Double) {
-        tearDownPlayer()
-        playbackError = nil
-
-        guard let server = activeServer else {
-            isBuffering = false
-            playbackError = "Không tìm thấy link phát cho tập này."
-            return
+    private func toggleOrientation() {
+        isLandscapeLocked.toggle()
+        if isLandscapeLocked {
+            OrientationManager.rotate(to: .landscapeRight)
+        } else {
+            OrientationManager.rotate(to: .portrait)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                AppDelegate.orientationLock = .allButUpsideDown
+            }
         }
+    }
 
-        if !server.isDirectVideo {
-            isBuffering = false
-            store.recordProgress(series: request.series, episode: currentEpisode, position: 0, duration: 0)
-            return
+    private func toggleControls() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            showControls.toggle()
         }
+        if showControls {
+            scheduleAutoHide()
+        } else {
+            hideWorkItem?.cancel()
+        }
+    }
 
-        isBuffering = true
-
-        let headers = [
-            "Referer": "https://vteen.shop/",
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
-        ]
-        let asset = AVURLAsset(url: server.url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        let item = AVPlayerItem(asset: asset)
-        let newPlayer = AVPlayer(playerItem: item)
-        newPlayer.allowsExternalPlayback = true
-        newPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true
-
-        statusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
-            DispatchQueue.main.async {
-                switch observedItem.status {
-                case .readyToPlay:
-                    self.isBuffering = false
-                    if startTime > 1 {
-                        let target = CMTime(seconds: startTime, preferredTimescale: 600)
-                        newPlayer.seek(to: target)
-                    }
-                    newPlayer.play()
-                case .failed:
-                    self.isBuffering = false
-                    if self.servers.count > 1 && self.serverIndex == 0 {
-                        // Auto-fallback to backup server once
-                        self.serverIndex = 1
-                        self.startPlayback(seekTo: startTime)
-                    } else {
-                        self.playbackError = "Không phát được nguồn video này."
-                    }
-                default:
-                    break
+    private func scheduleAutoHide() {
+        hideWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            if engine.isPlaying && !isScrubbing && engine.errorMessage == nil {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    showControls = false
                 }
             }
         }
-
-        let interval = CMTime(seconds: 5, preferredTimescale: 600)
-        timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak newPlayer] time in
-            guard let p = newPlayer, let d = p.currentItem?.duration.seconds, d.isFinite, d > 1 else { return }
-            let pos = time.seconds
-            guard pos.isFinite, abs(pos - lastSavedAt) >= 4 else { return }
-            lastSavedAt = pos
-            store.recordProgress(series: request.series, episode: currentEpisode, position: pos, duration: d)
-        }
-
-        self.player = newPlayer
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
     }
 
-    private func saveCurrentProgress() {
-        guard let p = player else { return }
-        let pos = p.currentTime().seconds
-        let dur = p.currentItem?.duration.seconds ?? 0
-        if pos.isFinite && pos > 1 {
-            store.recordProgress(
-                series: request.series,
-                episode: currentEpisode,
-                position: pos,
-                duration: dur.isFinite ? dur : 0
-            )
+    private func triggerDoubleTapSkip(delta: Double) {
+        engine.skip(by: delta)
+        let side = delta < 0 ? -1 : 1
+        if skipFeedbackSide == side {
+            skipFeedbackAmount += Int(delta)
+        } else {
+            skipFeedbackSide = side
+            skipFeedbackAmount = Int(delta)
         }
+        skipFeedbackWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            withAnimation(.easeOut(duration: 0.2)) {
+                skipFeedbackSide = 0
+                skipFeedbackAmount = 0
+            }
+        }
+        skipFeedbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: work)
     }
 
-    private func tearDownPlayer() {
-        if let obs = timeObserver, let p = player {
-            p.removeTimeObserver(obs)
-        }
-        timeObserver = nil
-        statusObserver?.invalidate()
-        statusObserver = nil
-        player?.pause()
-        player = nil
+    private func saveProgressNow() {
+        guard activeServer?.isDirectVideo == true, engine.currentTime > 1 else { return }
+        store.recordProgress(
+            series: request.series,
+            episode: currentEpisode,
+            position: engine.currentTime,
+            duration: engine.duration
+        )
+    }
+
+    private func compactServerLabel(_ raw: String) -> String {
+        let upper = raw.uppercased()
+        if upper.contains("THUY") { return "TM" }
+        if upper.contains("VIET") { return "VS" }
+        if upper.contains("LỒNG") || upper.contains("LONG") { return "LT" }
+        return String(upper.prefix(6))
+    }
+
+    private func formatRate(_ rate: Float) -> String {
+        rate == floor(rate) ? String(format: "%.0fx", rate) : String(format: "%.2gx", rate)
+    }
+
+    private func formatTime(_ seconds: Double) -> String {
+        let total = max(Int(seconds.isFinite ? seconds : 0), 0)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 }
 
-// MARK: - Native AVPlayerViewController bridge
+// MARK: - Smooth Scrubber with Buffer Track
 
-private struct NativeAVPlayerController: UIViewControllerRepresentable {
-    let player: AVPlayer
+private struct SmoothScrubber: View {
+    let value: Double
+    let buffered: Double
+    let duration: Double
+    let onEditingChanged: (Bool, Double) -> Void
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.player = player
-        controller.allowsPictureInPicturePlayback = true
-        controller.showsPlaybackControls = true
-        controller.entersFullScreenWhenPlaybackBegins = false
-        controller.exitsFullScreenWhenPlaybackEnds = false
-        controller.view.backgroundColor = .black
-        return controller
-    }
+    @State private var isDragging = false
 
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        if uiViewController.player !== player {
-            uiViewController.player = player
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let safeDur = max(duration, 1)
+            let progress = duration > 0 ? min(max(value / safeDur, 0), 1) : 0
+            let bufProgress = duration > 0 ? min(max(buffered / safeDur, 0), 1) : 0
+            let knobSize: CGFloat = isDragging ? 18 : 13
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.24))
+                    .frame(height: 4)
+
+                Capsule()
+                    .fill(Color.white.opacity(0.42))
+                    .frame(width: w * bufProgress, height: 4)
+
+                Capsule()
+                    .fill(Theme.cyanGradient)
+                    .frame(width: w * progress, height: 4)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: knobSize, height: knobSize)
+                    .shadow(color: Theme.cyan.opacity(0.5), radius: isDragging ? 6 : 2)
+                    .offset(x: max(min(w * progress - knobSize / 2, w - knobSize), 0))
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        let ratio = min(max(gesture.location.x / w, 0), 1)
+                        let seconds = Double(ratio) * safeDur
+                        isDragging = true
+                        onEditingChanged(true, seconds)
+                    }
+                    .onEnded { gesture in
+                        let ratio = min(max(gesture.location.x / w, 0), 1)
+                        let seconds = Double(ratio) * safeDur
+                        isDragging = false
+                        onEditingChanged(false, seconds)
+                    }
+            )
         }
     }
+}
+
+// MARK: - Bare AVPlayerLayer host (zero Apple chrome overlap)
+
+private struct PlayerSurfaceView: UIViewRepresentable {
+    @ObservedObject var engine: PlayerEngine
+
+    func makeUIView(context: Context) -> PlayerContainerView {
+        let view = PlayerContainerView()
+        view.playerLayer.player = engine.player
+        view.playerLayer.videoGravity = engine.videoGravity
+        engine.attach(playerLayer: view.playerLayer)
+        return view
+    }
+
+    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        if uiView.playerLayer.player !== engine.player {
+            uiView.playerLayer.player = engine.player
+        }
+        if uiView.playerLayer.videoGravity != engine.videoGravity {
+            uiView.playerLayer.videoGravity = engine.videoGravity
+        }
+        engine.attach(playerLayer: uiView.playerLayer)
+    }
+
+    final class PlayerContainerView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .black
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+    }
+}
+
+// MARK: - Native AirPlay Route Picker
+
+private struct AirPlayButtonView: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = .white
+        picker.activeTintColor = UIColor(red: 0, green: 0.91, blue: 1, alpha: 1)
+        picker.backgroundColor = .clear
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
 // MARK: - Fallback embed player for YouTube / third-party iframes only

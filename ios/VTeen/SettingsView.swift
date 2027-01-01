@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var updateChecker: UpdateChecker
 
     @State private var showLockConfirm = false
     @State private var toastMessage: String?
@@ -16,7 +17,36 @@ struct SettingsView: View {
                         row("Nguồn dữ liệu", value: "vteen.shop")
                         row("Tổng số phim", value: "\(store.catalog.count)")
                         row("Mã hóa Vault", value: store.vaultMeta != nil ? "AES-256-GCM" : "Không bật")
-                        row("Phiên bản app", value: AppConfig.appVersion)
+                        row("Phiên bản app", value: "v\(updateChecker.currentVersion) (\(updateChecker.currentBuild))")
+                    }
+                    .listRowBackground(Theme.surface)
+
+                    Section(header: Text("Cập nhật ứng dụng")) {
+                        Button {
+                            Task {
+                                await updateChecker.check(silent: false)
+                                if let msg = updateChecker.lastStatus {
+                                    showToast(msg)
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Label("Kiểm tra bản cập nhật", systemImage: "arrow.triangle.2.circlepath")
+                                    .foregroundColor(.white)
+                                Spacer()
+                                if updateChecker.isChecking {
+                                    ProgressView().tint(Theme.cyan)
+                                }
+                            }
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = UpdateChecker.sourceFeedURLString
+                            showToast("Đã copy link source.json")
+                        } label: {
+                            Label("Copy link Source (SideStore / AltStore)", systemImage: "doc.on.doc")
+                                .foregroundColor(Theme.cyan)
+                        }
                     }
                     .listRowBackground(Theme.surface)
 
