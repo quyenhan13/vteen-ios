@@ -84,6 +84,8 @@ final class AppStore: ObservableObject {
         do {
             let items = try await VaultService.shared.fetchCatalogAPI()
             catalog = items
+            // Always drop cached series details on catalog refresh so updated episodes/links appear immediately
+            seriesCache.removeAll()
         } catch VaultError.unauthorized {
             VaultService.shared.clearSession()
             currentUsername = nil
@@ -104,8 +106,14 @@ final class AppStore: ObservableObject {
 
     // MARK: - Series detail
 
-    func loadSeries(slug: String) async throws -> SeriesDetail {
-        if let cached = seriesCache[slug] { return cached }
+    func cachedSeries(slug: String) -> SeriesDetail? {
+        seriesCache[slug]
+    }
+
+    func loadSeries(slug: String, forceRefresh: Bool = false) async throws -> SeriesDetail {
+        if !forceRefresh, let cached = seriesCache[slug] {
+            return cached
+        }
         do {
             let detail = try await VaultService.shared.fetchSeriesAPI(slug: slug)
             seriesCache[slug] = detail

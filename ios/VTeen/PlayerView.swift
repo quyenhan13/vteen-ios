@@ -619,6 +619,9 @@ struct PlayerView: View {
                     }
                 }
                 Button {
+                    if let opt = activeOption {
+                        resolvedCache.removeValue(forKey: "\(currentEpisode.episode)-\(opt.number)")
+                    }
                     loadActiveServer(resumeAt: engine.currentTime)
                 } label: {
                     Text("Thử lại")

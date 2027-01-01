@@ -42,6 +42,9 @@ struct MovieDetailView: View {
                 }
                 .padding(.bottom, 32)
             }
+            .refreshable {
+                await loadDetail(force: true)
+            }
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -56,7 +59,7 @@ struct MovieDetailView: View {
             }
         }
         .task(id: movie.slug) {
-            await loadDetail()
+            await loadDetail(force: true)
         }
     }
 
@@ -255,13 +258,21 @@ struct MovieDetailView: View {
         return String(upper.prefix(6))
     }
 
-    private func loadDetail() async {
-        isLoading = true
+    private func loadDetail(force: Bool = false) async {
+        // Show cached detail immediately (stale-while-revalidate) while fetching fresh episodes from API
+        if detail == nil, let cached = store.cachedSeries(slug: movie.slug) {
+            detail = cached
+            isLoading = false
+        } else if detail == nil {
+            isLoading = true
+        }
         errorMessage = nil
         do {
-            detail = try await store.loadSeries(slug: movie.slug)
+            detail = try await store.loadSeries(slug: movie.slug, forceRefresh: force)
         } catch {
-            errorMessage = error.localizedDescription
+            if detail == nil {
+                errorMessage = error.localizedDescription
+            }
         }
         isLoading = false
     }

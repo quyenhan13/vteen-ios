@@ -44,10 +44,12 @@ final class VaultService {
     private let catalogCacheName = "vteen_catalog_cache.json"
 
     private init() {
-        let config = URLSessionConfiguration.default
+        // Use ephemeral session for API calls so they never read/write URLCache.shared (reserved for posters)
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
-        config.requestCachePolicy = .reloadRevalidatingCacheData
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.urlCache = nil
         self.session = URLSession(configuration: config)
     }
 
@@ -218,8 +220,10 @@ final class VaultService {
             guard let url = URL(string: base.absoluteString + path) else { continue }
             var request = URLRequest(url: url)
             request.httpMethod = method
-            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.timeoutInterval = (base == AppConfig.apiBases.first) ? 5 : 12
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            request.setValue("no-cache", forHTTPHeaderField: "Pragma")
 
             if let body = body {
                 request.httpBody = body
