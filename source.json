@@ -14,11 +14,11 @@
       "tintColor": "00E8FF",
       "versions": [
         {
-          "version": "1.0.8",
+          "version": "1.0.9",
           "date": "2027-01-01",
-          "size": 1060815,
-          "downloadURL": "https://github.com/quyenhan13/vteen-ios/releases/download/v1.0.8/VTeen-unsigned.ipa",
-          "localizedDescription": "Bản phát hành v1.0.8 (build 8)."
+          "size": 1062817,
+          "downloadURL": "https://github.com/quyenhan13/vteen-ios/releases/download/v1.0.9/VTeen-unsigned.ipa",
+          "localizedDescription": "Bản phát hành v1.0.9 (build 9)."
         }
       ],
       "appPermissions": {
