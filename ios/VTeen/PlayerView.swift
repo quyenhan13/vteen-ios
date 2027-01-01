@@ -120,6 +120,7 @@ struct PlayerView: View {
         ZStack {
             PlayerSurfaceView(engine: engine)
                 .ignoresSafeArea()
+                .allowsHitTesting(false)
 
             // Tap & Double-tap gesture surface
             HStack(spacing: 0) {
@@ -810,7 +811,10 @@ private struct PlayerSurfaceView: UIViewRepresentable {
         let view = PlayerContainerView()
         view.playerLayer.player = engine.player
         view.playerLayer.videoGravity = engine.videoGravity
-        engine.attach(playerLayer: view.playerLayer)
+        // Defer PiP setup off the SwiftUI view-creation pass to avoid mutating @Published during update
+        DispatchQueue.main.async {
+            engine.attach(playerLayer: view.playerLayer)
+        }
         return view
     }
 
@@ -821,7 +825,6 @@ private struct PlayerSurfaceView: UIViewRepresentable {
         if uiView.playerLayer.videoGravity != engine.videoGravity {
             uiView.playerLayer.videoGravity = engine.videoGravity
         }
-        engine.attach(playerLayer: uiView.playerLayer)
     }
 
     final class PlayerContainerView: UIView {

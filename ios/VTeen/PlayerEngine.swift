@@ -39,6 +39,7 @@ final class PlayerEngine: NSObject, ObservableObject {
     private var chaseTime: CMTime = .invalid
     private var pendingResumeTime: Double = 0
     private var isScrubbing = false
+    private var shouldPlay = true
 
     override init() {
         super.init()
@@ -68,6 +69,7 @@ final class PlayerEngine: NSObject, ObservableObject {
         clearCurrentItemObservers()
         errorMessage = nil
         isBuffering = true
+        shouldPlay = true
         currentTime = max(0, resumeAt)
         duration = 0
         bufferedTime = 0
@@ -77,21 +79,22 @@ final class PlayerEngine: NSObject, ObservableObject {
 
         let headers = [
             "Referer": "https://vteen.shop/",
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
         ]
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
 
         // Optimized HLS buffering to prevent stalls and speed up seek recovery
-        item.preferredForwardBufferDuration = 15
+        item.preferredForwardBufferDuration = 12
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
 
         observeItem(item)
         player.replaceCurrentItem(with: item)
-        player.playImmediately(atRate: playbackRate)
+        startPlayingRespectingBuffer()
     }
 
     func stop() {
+        shouldPlay = false
         clearCurrentItemObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -103,22 +106,33 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func togglePlayPause() {
         if player.timeControlStatus == .playing || player.rate > 0 {
+            shouldPlay = false
             player.pause()
             isPlaying = false
         } else {
+            shouldPlay = true
             // If finished at end, restart cleanly
             if duration > 1 && currentTime >= duration - 0.5 {
                 seek(to: 0, exact: true)
             }
-            player.playImmediately(atRate: playbackRate)
+            startPlayingRespectingBuffer()
             isPlaying = true
         }
     }
 
     func setRate(_ rate: Float) {
         playbackRate = rate
-        if isPlaying {
+        if shouldPlay && isPlaying {
             player.rate = rate
+        }
+    }
+
+    private func startPlayingRespectingBuffer() {
+        guard shouldPlay else { return }
+        // Let AVPlayer buffer cleanly before starting (unlike playImmediately)
+        player.play()
+        if playbackRate != 1.0 {
+            player.rate = playbackRate
         }
     }
 
@@ -251,9 +265,10 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     private func observeItem(_ item: AVPlayerItem) {
-        statusObserver = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
             let status = observed.status
             let errText = observed.error?.localizedDescription
+            let errCode = (observed.error as NSError?)?.code
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 switch status {
@@ -268,10 +283,14 @@ final class PlayerEngine: NSObject, ObservableObject {
                     } else if self.chaseTime.isValid && !self.isSeekInProgress {
                         self.performNextSeek(exact: true)
                     }
-                    self.player.playImmediately(atRate: self.playbackRate)
+                    self.startPlayingRespectingBuffer()
                 case .failed:
                     self.isBuffering = false
-                    self.errorMessage = errText ?? "Không phát được nguồn video này."
+                    if let code = errCode {
+                        self.errorMessage = "\(errText ?? "Lỗi phát video") (mã \(code))"
+                    } else {
+                        self.errorMessage = errText ?? "Không phát được nguồn video này."
+                    }
                     self.onItemFailed?()
                 default:
                     break
@@ -314,8 +333,8 @@ final class PlayerEngine: NSObject, ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.isBuffering = true
-                if self.isPlaying {
-                    self.player.playImmediately(atRate: self.playbackRate)
+                if self.shouldPlay {
+                    self.startPlayingRespectingBuffer()
                 }
             }
         }
