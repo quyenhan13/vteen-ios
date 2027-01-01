@@ -1,0 +1,30 @@
+{
+  "name": "VTEEN Movies",
+  "identifier": "shop.vteen.source",
+  "subtitle": "App xem phim native cho vteen.shop",
+  "iconURL": "https://raw.githubusercontent.com/quyenhan13/vteen-ios/main/ios/VTeen/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+  "apps": [
+    {
+      "name": "VTEEN",
+      "bundleIdentifier": "shop.vteen.app",
+      "developerName": "VTEEN",
+      "subtitle": "Kho phim trực tuyến native HLS",
+      "localizedDescription": "App xem phim native SwiftUI + AVPlayer cho vteen.shop. Hỗ trợ giải mã AES-256-GCM Vault, PiP, AirPlay, xoay ngang fullscreen, đổi server và lưu tiến độ xem.",
+      "iconURL": "https://raw.githubusercontent.com/quyenhan13/vteen-ios/main/ios/VTeen/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
+      "tintColor": "00E8FF",
+      "versions": [
+        {
+          "version": "1.0.7",
+          "date": "2027-01-01",
+          "size": 1059953,
+          "downloadURL": "https://github.com/quyenhan13/vteen-ios/releases/download/v1.0.7/VTeen-unsigned.ipa",
+          "localizedDescription": "Bản phát hành v1.0.7 (build 7)."
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ]
+}
