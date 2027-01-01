@@ -25,6 +25,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        // Large disk & memory cache so movie posters load instantaneously across scrolls & launches
+        URLCache.shared = URLCache(
+            memoryCapacity: 40 * 1024 * 1024,
+            diskCapacity: 150 * 1024 * 1024,
+            diskPath: "vteen_url_cache"
+        )
+
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetooth])
         try? session.setActive(true)

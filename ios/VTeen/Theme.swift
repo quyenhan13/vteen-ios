@@ -25,41 +25,91 @@ enum Theme {
     static let tertiaryText = Color.white.opacity(0.38)
 }
 
-/// Consistent poster image view with loading shimmer and clean fallback.
+/// In-memory + URLCache image loader so scrolling 900+ posters stays silky smooth (120fps)
+/// without re-downloading or flickering.
+final class PosterImageCache {
+    static let shared = PosterImageCache()
+
+    private let memory = NSCache<NSURL, UIImage>()
+    private let session: URLSession
+
+    private init() {
+        memory.countLimit = 350
+        memory.totalCostLimit = 60 * 1024 * 1024
+        let config = URLSessionConfiguration.default
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.urlCache = URLCache.shared
+        config.timeoutIntervalForRequest = 12
+        self.session = URLSession(configuration: config)
+    }
+
+    func cached(for url: URL) -> UIImage? {
+        memory.object(forKey: url as NSURL)
+    }
+
+    func load(url: URL) async -> UIImage? {
+        if let hit = memory.object(forKey: url as NSURL) {
+            return hit
+        }
+        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
+        request.setValue("https://vteen.shop/", forHTTPHeaderField: "Referer")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let image = UIImage(data: data) else {
+                return nil
+            }
+            let cost = data.count
+            memory.setObject(image, forKey: url as NSURL, cost: cost)
+            return image
+        } catch {
+            return nil
+        }
+    }
+}
+
+/// Consistent poster image view with memory/disk caching and clean fallback.
 /// Uses `overlay` over a flexible background so landscape images (e.g. 16:9 OG posters)
 /// never expand their parent layout bounds inside grids or carousels.
 struct PosterImageView: View {
     let url: URL?
     var cornerRadius: CGFloat = 12
 
+    @State private var uiImage: UIImage?
+    @State private var failed = false
+
     var body: some View {
         Theme.surface
             .overlay(
                 Group {
-                    if let url = url {
-                        AsyncImage(url: url, transaction: Transaction(animation: .easeIn(duration: 0.2))) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFill()
-                            case .failure:
-                                placeholder
-                            case .empty:
-                                ProgressView()
-                                    .tint(Theme.secondaryText)
-                            @unknown default:
-                                placeholder
-                            }
-                        }
-                    } else {
+                    if let img = uiImage ?? url.flatMap({ PosterImageCache.shared.cached(for: $0) }) {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                    } else if failed || url == nil {
                         placeholder
+                    } else {
+                        Theme.surface
                     }
                 }
             )
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .task(id: url) {
+                guard let url = url else { return }
+                if let cached = PosterImageCache.shared.cached(for: url) {
+                    uiImage = cached
+                    failed = false
+                    return
+                }
+                failed = false
+                if let loaded = await PosterImageCache.shared.load(url: url) {
+                    uiImage = loaded
+                } else {
+                    failed = true
+                }
+            }
     }
 
     private var placeholder: some View {

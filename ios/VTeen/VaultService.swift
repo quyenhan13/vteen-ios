@@ -219,7 +219,7 @@ final class VaultService {
             var request = URLRequest(url: url)
             request.httpMethod = method
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            request.timeoutInterval = 15
+            request.timeoutInterval = (base == AppConfig.apiBases.first) ? 5 : 12
 
             if let body = body {
                 request.httpBody = body

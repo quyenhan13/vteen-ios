@@ -3,8 +3,8 @@ import Foundation
 enum AppConfig {
     static let baseURL = URL(string: "https://vteen.shop")!
     static let apiBases: [URL] = [
-        URL(string: "https://vps-api.vteen.shop")!,
-        URL(string: "https://api.vteen.shop")!
+        URL(string: "https://api.vteen.shop")!,
+        URL(string: "https://vps-api.vteen.shop")!
     ]
     static let appVersion = "1.0.0"
     static let vaultVerifierText = "VTEEN_VAULT_OK_V1"
