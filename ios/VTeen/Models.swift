@@ -2,10 +2,32 @@ import Foundation
 
 enum AppConfig {
     static let baseURL = URL(string: "https://vteen.shop")!
+    static let apiBases: [URL] = [
+        URL(string: "https://vps-api.vteen.shop")!,
+        URL(string: "https://api.vteen.shop")!
+    ]
     static let appVersion = "1.0.0"
     static let vaultVerifierText = "VTEEN_VAULT_OK_V1"
     static let maxLoginAttempts = 5
     static let lockoutDuration: TimeInterval = 5 * 60
+}
+
+// MARK: - REST API
+
+struct APIUser: Codable, Equatable {
+    let username: String
+    let role: String?
+}
+
+struct LoginResponse: Codable {
+    let ok: Bool?
+    let token: String?
+    let user: APIUser?
+    let error: String?
+}
+
+struct CatalogAPIResponse: Codable {
+    let items: [MovieItem]
 }
 
 // MARK: - Vault

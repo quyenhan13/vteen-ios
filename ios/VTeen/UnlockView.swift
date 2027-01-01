@@ -3,15 +3,20 @@ import SwiftUI
 struct UnlockView: View {
     @EnvironmentObject private var store: AppStore
 
+    @State private var username = "vteen"
     @State private var password = ""
     @State private var showPassword = false
-    @FocusState private var isFocused: Bool
+    @FocusState private var focusedField: Field?
+
+    private enum Field {
+        case username
+        case password
+    }
 
     var body: some View {
         ZStack {
             Theme.background.ignoresSafeArea()
 
-            // Subtle cinema ambient glow
             RadialGradient(
                 colors: [Theme.cyan.opacity(0.16), Color.clear],
                 center: .topLeading,
@@ -39,8 +44,8 @@ struct UnlockView: View {
                             RoundedRectangle(cornerRadius: 24, style: .continuous)
                                 .stroke(Theme.cyan.opacity(0.32), lineWidth: 1)
                         )
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 34, weight: .semibold))
+                    Image(systemName: "play.tv.fill")
+                        .font(.system(size: 32, weight: .semibold))
                         .foregroundColor(Theme.cyan)
                 }
 
@@ -49,7 +54,7 @@ struct UnlockView: View {
                         .font(.system(size: 32, weight: .black, design: .rounded))
                         .foregroundColor(.white)
 
-                    Text("Nhập mật khẩu kho phim để giải mã danh sách và xem phim trực tiếp.")
+                    Text("Đăng nhập tài khoản vteen.shop để tải danh sách phim và xem trực tiếp.")
                         .font(.system(size: 14))
                         .foregroundColor(Theme.secondaryText)
                         .multilineTextAlignment(.center)
@@ -57,9 +62,9 @@ struct UnlockView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Image(systemName: "checkmark.shield.fill")
+                    Image(systemName: "bolt.shield.fill")
                         .font(.system(size: 11))
-                    Text("AES-256-GCM • PBKDF2-SHA256")
+                    Text("VTEEN REST API • HTTPS")
                         .font(.system(size: 11, weight: .bold))
                 }
                 .foregroundColor(Color(red: 0.2, green: 0.85, blue: 0.6))
@@ -70,16 +75,38 @@ struct UnlockView: View {
 
                 VStack(spacing: 14) {
                     HStack(spacing: 10) {
+                        Image(systemName: "person.fill")
+                            .foregroundColor(Theme.secondaryText)
+                        TextField("Tài khoản", text: $username)
+                            .focused($focusedField, equals: .username)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .submitLabel(.next)
+                            .onSubmit { focusedField = .password }
+                            .foregroundColor(.white)
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 52)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(focusedField == .username ? Theme.cyan.opacity(0.6) : Theme.border, lineWidth: 1)
+                    )
+
+                    HStack(spacing: 10) {
+                        Image(systemName: "lock.fill")
+                            .foregroundColor(Theme.secondaryText)
                         Group {
                             if showPassword {
-                                TextField("Mật khẩu kho phim", text: $password)
+                                TextField("Mật khẩu", text: $password)
                                     .autocapitalization(.none)
                                     .disableAutocorrection(true)
                             } else {
-                                SecureField("Mật khẩu kho phim", text: $password)
+                                SecureField("Mật khẩu", text: $password)
                             }
                         }
-                        .focused($isFocused)
+                        .focused($focusedField, equals: .password)
                         .submitLabel(.go)
                         .onSubmit { submit() }
                         .foregroundColor(.white)
@@ -97,7 +124,7 @@ struct UnlockView: View {
                     .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(isFocused ? Theme.cyan.opacity(0.6) : Theme.border, lineWidth: 1)
+                            .stroke(focusedField == .password ? Theme.cyan.opacity(0.6) : Theme.border, lineWidth: 1)
                     )
 
                     if let error = store.unlockError {
@@ -118,10 +145,10 @@ struct UnlockView: View {
                                 ProgressView()
                                     .tint(.black)
                             } else {
-                                Image(systemName: "lock.open.fill")
-                                    .font(.system(size: 14, weight: .bold))
+                                Image(systemName: "arrow.right.circle.fill")
+                                    .font(.system(size: 15, weight: .bold))
                             }
-                            Text(store.isUnlocking ? "Đang giải mã..." : "MỞ KHO PHIM")
+                            Text(store.isUnlocking ? "Đang đăng nhập..." : "ĐĂNG NHẬP")
                                 .font(.system(size: 15, weight: .heavy))
                         }
                         .foregroundColor(.black)
@@ -129,8 +156,8 @@ struct UnlockView: View {
                         .frame(height: 52)
                         .background(Theme.cyanGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .disabled(store.isUnlocking || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .opacity(password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.55 : 1)
+                    .disabled(store.isUnlocking || isFormIncomplete)
+                    .opacity(isFormIncomplete ? 0.55 : 1)
                 }
                 .padding(20)
                 .background(Theme.surface.opacity(0.72), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
@@ -139,28 +166,27 @@ struct UnlockView: View {
                         .stroke(Theme.border, lineWidth: 1)
                 )
 
-                if let count = store.vaultMeta?.seriesCount, count > 0 {
-                    Text("\(count) bộ phim sẵn sàng phát native HLS")
-                        .font(.system(size: 12))
-                        .foregroundColor(Theme.tertiaryText)
-                }
-
                 Spacer()
             }
             .padding(.horizontal, 24)
         }
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                isFocused = true
+                focusedField = .password
             }
         }
     }
 
+    private var isFormIncomplete: Bool {
+        username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
+    }
+
     private func submit() {
-        isFocused = false
-        let current = password
+        focusedField = nil
+        let user = username
+        let pass = password
         Task {
-            await store.unlock(password: current)
+            await store.login(username: user, password: pass)
         }
     }
 }

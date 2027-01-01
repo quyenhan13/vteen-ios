@@ -14,9 +14,9 @@ struct SettingsView: View {
 
                 List {
                     Section(header: Text("Kho phim")) {
-                        row("Nguồn dữ liệu", value: "vteen.shop")
+                        row("Nguồn API", value: "vps-api.vteen.shop")
+                        row("Tài khoản", value: store.currentUsername ?? "—")
                         row("Tổng số phim", value: "\(store.catalog.count)")
-                        row("Mã hóa Vault", value: store.vaultMeta != nil ? "AES-256-GCM" : "Không bật")
                         row("Phiên bản app", value: "v\(updateChecker.currentVersion) (\(updateChecker.currentBuild))")
                     }
                     .listRowBackground(Theme.surface)
@@ -71,17 +71,15 @@ struct SettingsView: View {
                     }
                     .listRowBackground(Theme.surface)
 
-                    if store.vaultMeta != nil {
-                        Section(header: Text("Bảo mật")) {
-                            Button {
-                                showLockConfirm = true
-                            } label: {
-                                Label("Khóa kho phim (đăng xuất)", systemImage: "lock.fill")
-                                    .foregroundColor(.red.opacity(0.95))
-                            }
+                    Section(header: Text("Tài khoản")) {
+                        Button {
+                            showLockConfirm = true
+                        } label: {
+                            Label("Đăng xuất", systemImage: "rectangle.portrait.and.arrow.right")
+                                .foregroundColor(.red.opacity(0.95))
                         }
-                        .listRowBackground(Theme.surface)
                     }
+                    .listRowBackground(Theme.surface)
                 }
                 .listStyle(InsetGroupedListStyle())
                 .onAppear {

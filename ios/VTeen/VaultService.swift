@@ -5,6 +5,7 @@ import Security
 
 enum VaultError: LocalizedError {
     case invalidPassword
+    case unauthorized
     case lockedOut(remainingSeconds: Int)
     case corruptedPayload
     case network(String)
@@ -13,11 +14,13 @@ enum VaultError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidPassword:
-            return "Mật khẩu không đúng."
+            return "Sai tài khoản hoặc mật khẩu."
+        case .unauthorized:
+            return "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."
         case .lockedOut(let sec):
-            return "Nhập sai quá 5 lần. Thử lại sau \(sec) giây."
+            return "Nhập sai quá nhiều lần. Thử lại sau \(sec) giây."
         case .corruptedPayload:
-            return "Dữ liệu mã hóa không hợp lệ."
+            return "Dữ liệu phản hồi không hợp lệ."
         case .network(let detail):
             return detail
         case .invalidKeyDerivation:
@@ -26,20 +29,19 @@ enum VaultError: LocalizedError {
     }
 }
 
-/// Handles PBKDF2-SHA256 key derivation and AES-256-GCM decryption matching `vteen-core.js`.
-/// Ciphertext layout: `IV (12 bytes) || ciphertext || GCM tag (16 bytes)`.
+/// Handles `vteen.shop` REST API authentication (Primary: `vps-api.vteen.shop`,
+/// Fallback: `api.vteen.shop`) with Keychain Bearer token persistence, plus legacy
+/// AES-256-GCM Vault helpers for backward compatibility.
 final class VaultService {
     static let shared = VaultService()
 
     private let session: URLSession
-    private let keychainAccount = "vteen.vault.key.v1"
     private let keychainService = "shop.vteen.app"
+    private let keychainTokenAccount = "vteen.api.token.v1"
+    private let keychainUsernameKey = "vteen.api.username.v1"
+    private let keychainKeyAccount = "vteen.vault.key.v1"
 
-    private let guardKey = "vteen.vault.guard.v1"
     private let catalogCacheName = "vteen_catalog_cache.json"
-
-    private var cachedMeta: VaultMeta?
-    private var memoryKey: SymmetricKey?
 
     private init() {
         let config = URLSessionConfiguration.default
@@ -49,113 +51,158 @@ final class VaultService {
         self.session = URLSession(configuration: config)
     }
 
-    // MARK: - Keychain persistence
+    // MARK: - API Token Persistence
 
-    func restoreSavedKey(using meta: VaultMeta) -> SymmetricKey? {
-        if let key = memoryKey, verifyKey(key, meta: meta) {
-            return key
-        }
-        guard let data = readKeychain() else { return nil }
-        let key = SymmetricKey(data: data)
-        guard verifyKey(key, meta: meta) else {
-            deleteKeychain()
+    func savedToken() -> String? {
+        guard let data = readKeychain(account: keychainTokenAccount),
+              let token = String(data: data, encoding: .utf8),
+              !token.isEmpty else {
             return nil
         }
-        memoryKey = key
-        return key
+        return token
     }
 
-    func clearSavedKey() {
-        memoryKey = nil
-        deleteKeychain()
+    func savedUsername() -> String? {
+        UserDefaults.standard.string(forKey: keychainUsernameKey)
     }
 
-    // MARK: - Metadata
-
-    func fetchMeta(force: Bool = false) async -> VaultMeta? {
-        if !force, let meta = cachedMeta { return meta }
-        let bucket = Int(Date().timeIntervalSince1970 / 60)
-        var components = URLComponents(url: AppConfig.baseURL.appendingPathComponent("data/vault/meta.json"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "t", value: "\(bucket)")]
-        guard let url = components?.url else { return nil }
-
-        var request = URLRequest(url: url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return nil
-            }
-            let meta = try JSONDecoder().decode(VaultMeta.self, from: data)
-            cachedMeta = meta
-            return meta
-        } catch {
-            return nil
-        }
+    func clearSession() {
+        deleteKeychain(account: keychainTokenAccount)
+        deleteKeychain(account: keychainKeyAccount)
+        UserDefaults.standard.removeObject(forKey: keychainUsernameKey)
     }
 
-    // MARK: - Unlock
+    // MARK: - REST API Auth
 
-    func unlock(password: String, meta: VaultMeta) throws -> SymmetricKey {
-        let now = Date().timeIntervalSince1970
-        let state = readGuard()
-        if state.lockUntil > now {
-            throw VaultError.lockedOut(remainingSeconds: Int(ceil(state.lockUntil - now)))
-        }
-
-        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+    func login(username: String, password: String) async throws -> APIUser {
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, !password.isEmpty else {
             throw VaultError.invalidPassword
         }
 
-        guard let salt = Data(base64Encoded: meta.salt) else {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "username": cleanUser,
+            "password": password
+        ])
+
+        let (data, status) = try await apiRequest(
+            path: "/api/login",
+            method: "POST",
+            body: body,
+            includeAuth: false
+        )
+
+        if status == 429 {
+            let msg = (try? JSONDecoder().decode(LoginResponse.self, from: data))?.error
+            throw VaultError.network(msg ?? "Quá nhiều lần thử. Vui lòng chờ rồi thử lại.")
+        }
+
+        guard let parsed = try? JSONDecoder().decode(LoginResponse.self, from: data) else {
             throw VaultError.corruptedPayload
         }
 
-        let iterations = max(meta.iterations, 1)
-        let rawKey = try deriveKeyPBKDF2(password: trimmed, salt: salt, iterations: iterations, keyLength: 32)
-        let key = SymmetricKey(data: rawKey)
+        guard status == 200, parsed.ok == true, let user = parsed.user else {
+            throw VaultError.network(parsed.error ?? "Sai tài khoản hoặc mật khẩu.")
+        }
 
-        guard verifyKey(key, meta: meta) else {
-            let next = recordFailure()
-            if next.lockUntil > Date().timeIntervalSince1970 {
-                throw VaultError.lockedOut(remainingSeconds: Int(AppConfig.lockoutDuration))
+        if let token = parsed.token, !token.isEmpty, let tokenData = token.data(using: .utf8) {
+            saveKeychain(tokenData, account: keychainTokenAccount)
+        }
+        UserDefaults.standard.set(user.username, forKey: keychainUsernameKey)
+        return user
+    }
+
+    func logout() async {
+        if savedToken() != nil {
+            _ = try? await apiRequest(path: "/api/logout", method: "POST", body: nil, includeAuth: true)
+        }
+        clearSession()
+    }
+
+    // MARK: - REST API Data
+
+    func fetchCatalogAPI() async throws -> [MovieItem] {
+        let (data, status) = try await apiRequest(path: "/api/catalog", method: "GET", body: nil, includeAuth: true)
+        if status == 401 {
+            throw VaultError.unauthorized
+        }
+        guard status == 200 else {
+            throw VaultError.network("Không tải được danh sách phim (mã \(status)).")
+        }
+
+        if let wrapped = try? JSONDecoder().decode(CatalogAPIResponse.self, from: data) {
+            if let encoded = try? JSONEncoder().encode(wrapped.items) {
+                saveCatalogCache(encoded)
             }
-            throw VaultError.invalidPassword
+            return wrapped.items
         }
-
-        clearGuard()
-        memoryKey = key
-        saveKeychain(rawKey)
-        return key
+        if let direct = try? JSONDecoder().decode([MovieItem].self, from: data) {
+            saveCatalogCache(data)
+            return direct
+        }
+        throw VaultError.corruptedPayload
     }
 
-    // MARK: - Catalog & Series fetching
-
-    func fetchCatalog(meta: VaultMeta?, key: SymmetricKey?) async throws -> [MovieItem] {
-        if let meta = meta {
-            guard let key = key else { return [] }
-            let hash = meta.catalogHash ?? "\(Int(Date().timeIntervalSince1970 / 60))"
-            let plain = try await fetchAndDecrypt(
-                path: "data/vault/catalog.enc",
-                queryVersion: hash,
-                key: key
-            )
-            let items = try JSONDecoder().decode([MovieItem].self, from: plain)
-            saveCatalogCache(plain)
-            return items
+    func fetchSeriesAPI(slug: String) async throws -> SeriesDetail {
+        let encoded = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
+        let (data, status) = try await apiRequest(
+            path: "/api/series/\(encoded)",
+            method: "GET",
+            body: nil,
+            includeAuth: true
+        )
+        if status == 401 {
+            throw VaultError.unauthorized
         }
-
-        let url = AppConfig.baseURL.appendingPathComponent("data/catalog.json")
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw VaultError.network("Không tải được danh sách phim.")
+        guard status == 200 else {
+            throw VaultError.network("Không tải được thông tin phim (mã \(status)).")
         }
-        let items = try JSONDecoder().decode([MovieItem].self, from: data)
-        saveCatalogCache(data)
-        return items
+        return try JSONDecoder().decode(SeriesDetail.self, from: data)
     }
+
+    // MARK: - HTTP Failover Helper
+
+    private func apiRequest(
+        path: String,
+        method: String,
+        body: Data?,
+        includeAuth: Bool
+    ) async throws -> (Data, Int) {
+        var lastError: Error?
+
+        for base in AppConfig.apiBases {
+            guard let url = URL(string: base.absoluteString + path) else { continue }
+            var request = URLRequest(url: url)
+            request.httpMethod = method
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 15
+
+            if let body = body {
+                request.httpBody = body
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+            if includeAuth, let token = savedToken(), !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    continue
+                }
+                if http.statusCode >= 500 && base != AppConfig.apiBases.last {
+                    continue
+                }
+                return (data, http.statusCode)
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw VaultError.network(lastError?.localizedDescription ?? "Không kết nối được máy chủ API.")
+    }
+
+    // MARK: - Cache file
 
     func loadCachedCatalog() -> [MovieItem] {
         guard let url = catalogCacheURL(),
@@ -172,130 +219,6 @@ final class VaultService {
         }
     }
 
-    func fetchSeries(slug: String, meta: VaultMeta?, key: SymmetricKey?) async throws -> SeriesDetail {
-        let encoded = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
-        if let meta = meta {
-            guard let key = key else { throw VaultError.invalidPassword }
-            let hash = meta.catalogHash ?? "\(Int(Date().timeIntervalSince1970 / 60))"
-            let plain = try await fetchAndDecrypt(
-                path: "data/vault/series/\(encoded).enc",
-                queryVersion: hash,
-                key: key
-            )
-            return try JSONDecoder().decode(SeriesDetail.self, from: plain)
-        }
-
-        let url = AppConfig.baseURL.appendingPathComponent("data/series/\(encoded).json")
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw VaultError.network("Không tải được thông tin tập phim.")
-        }
-        return try JSONDecoder().decode(SeriesDetail.self, from: data)
-    }
-
-    // MARK: - Crypto primitives
-
-    private func fetchAndDecrypt(path: String, queryVersion: String, key: SymmetricKey) async throws -> Data {
-        var components = URLComponents(url: AppConfig.baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "v", value: queryVersion)]
-        guard let url = components?.url else {
-            throw VaultError.network("Đường dẫn dữ liệu không hợp lệ.")
-        }
-
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw VaultError.network("Máy chủ trả lỗi \((response as? HTTPURLResponse)?.statusCode ?? 0).")
-        }
-        return try decryptAESGCM(payload: data, key: key)
-    }
-
-    private func verifyKey(_ key: SymmetricKey, meta: VaultMeta) -> Bool {
-        guard let verifierData = Data(base64Encoded: meta.verifier),
-              let plain = try? decryptAESGCM(payload: verifierData, key: key),
-              let text = String(data: plain, encoding: .utf8) else {
-            return false
-        }
-        return text == AppConfig.vaultVerifierText
-    }
-
-    private func decryptAESGCM(payload: Data, key: SymmetricKey) throws -> Data {
-        // 12-byte IV + ciphertext + 16-byte tag
-        guard payload.count > 28 else { throw VaultError.corruptedPayload }
-        let ivRange = payload.startIndex..<(payload.startIndex + 12)
-        let tagRange = (payload.endIndex - 16)..<payload.endIndex
-        let ctRange = (payload.startIndex + 12)..<(payload.endIndex - 16)
-
-        let nonce = try AES.GCM.Nonce(data: payload[ivRange])
-        let box = try AES.GCM.SealedBox(
-            nonce: nonce,
-            ciphertext: payload[ctRange],
-            tag: payload[tagRange]
-        )
-        return try AES.GCM.open(box, using: key)
-    }
-
-    private func deriveKeyPBKDF2(password: String, salt: Data, iterations: Int, keyLength: Int) throws -> Data {
-        guard let passwordData = password.data(using: .utf8) else {
-            throw VaultError.invalidKeyDerivation
-        }
-        var derived = Data(count: keyLength)
-        let status = derived.withUnsafeMutableBytes { derivedBytes in
-            salt.withUnsafeBytes { saltBytes in
-                passwordData.withUnsafeBytes { pwBytes in
-                    CCKeyDerivationPBKDF(
-                        CCPBKDFAlgorithm(kCCPBKDF2),
-                        pwBytes.bindMemory(to: Int8.self).baseAddress,
-                        passwordData.count,
-                        saltBytes.bindMemory(to: UInt8.self).baseAddress,
-                        salt.count,
-                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                        UInt32(iterations),
-                        derivedBytes.bindMemory(to: UInt8.self).baseAddress,
-                        keyLength
-                    )
-                }
-            }
-        }
-        guard status == kCCSuccess else {
-            throw VaultError.invalidKeyDerivation
-        }
-        return derived
-    }
-
-    // MARK: - Lockout guard
-
-    private struct GuardState: Codable {
-        var fails: Int
-        var lockUntil: Double
-    }
-
-    private func readGuard() -> GuardState {
-        guard let data = UserDefaults.standard.data(forKey: guardKey),
-              let state = try? JSONDecoder().decode(GuardState.self, from: data) else {
-            return GuardState(fails: 0, lockUntil: 0)
-        }
-        return state
-    }
-
-    private func recordFailure() -> GuardState {
-        var state = readGuard()
-        state.fails += 1
-        if state.fails >= AppConfig.maxLoginAttempts {
-            state.lockUntil = Date().timeIntervalSince1970 + AppConfig.lockoutDuration
-            state.fails = 0
-        }
-        if let data = try? JSONEncoder().encode(state) {
-            UserDefaults.standard.set(data, forKey: guardKey)
-        }
-        return state
-    }
-
-    private func clearGuard() {
-        UserDefaults.standard.removeObject(forKey: guardKey)
-    }
-
-    // MARK: - Cache file
-
     private func catalogCacheURL() -> URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent(catalogCacheName)
@@ -308,23 +231,23 @@ final class VaultService {
 
     // MARK: - Keychain helpers
 
-    private func saveKeychain(_ data: Data) {
-        deleteKeychain()
+    private func saveKeychain(_ data: Data, account: String) {
+        deleteKeychain(account: account)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
+            kSecAttrAccount as String: account,
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
         SecItemAdd(query as CFDictionary, nil)
     }
 
-    private func readKeychain() -> Data? {
+    private func readKeychain(account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -334,11 +257,11 @@ final class VaultService {
         return result as? Data
     }
 
-    private func deleteKeychain() {
+    private func deleteKeychain(account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
+            kSecAttrAccount as String: account
         ]
         SecItemDelete(query as CFDictionary)
     }

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import SwiftUI
 
@@ -16,6 +15,7 @@ final class AppStore: ObservableObject {
     @Published var catalogError: String?
     @Published var unlockError: String?
     @Published var isUnlocking = false
+    @Published var currentUsername: String?
 
     @Published var selectedTab: Int = 0
     @Published var pendingDeepLinkSlug: String?
@@ -24,8 +24,6 @@ final class AppStore: ObservableObject {
     @Published var history: [WatchHistoryEntry] = []
     @Published var activePlayback: PlaybackRequest?
 
-    private(set) var vaultMeta: VaultMeta?
-    private var vaultKey: SymmetricKey?
     private var seriesCache: [String: SeriesDetail] = [:]
 
     private let favoritesKey = "vteen.favorites.v1"
@@ -35,50 +33,32 @@ final class AppStore: ObservableObject {
         loadLocalState()
     }
 
-    // MARK: - Bootstrap & Vault
+    // MARK: - Bootstrap & Auth
 
     func bootstrap() async {
         phase = .bootstrapping
         catalogError = nil
         unlockError = nil
 
-        let meta = await VaultService.shared.fetchMeta()
-        vaultMeta = meta
-
-        if let meta = meta {
-            if let key = VaultService.shared.restoreSavedKey(using: meta) {
-                vaultKey = key
-                phase = .ready
-                let cached = VaultService.shared.loadCachedCatalog()
-                if !cached.isEmpty { catalog = cached }
-                await refreshCatalog()
-            } else {
-                phase = .locked
-            }
-        } else {
-            // No vault configured: try plaintext catalog directly
+        if VaultService.shared.savedToken() != nil {
+            currentUsername = VaultService.shared.savedUsername()
             phase = .ready
             let cached = VaultService.shared.loadCachedCatalog()
             if !cached.isEmpty { catalog = cached }
             await refreshCatalog()
+        } else {
+            phase = .locked
         }
     }
 
-    func unlock(password: String) async {
-        guard let meta = vaultMeta else {
-            phase = .ready
-            await refreshCatalog()
-            return
-        }
+    func login(username: String, password: String) async {
         isUnlocking = true
         unlockError = nil
         defer { isUnlocking = false }
 
         do {
-            let key = try await Task.detached(priority: .userInitiated) {
-                try VaultService.shared.unlock(password: password, meta: meta)
-            }.value
-            vaultKey = key
+            let user = try await VaultService.shared.login(username: username, password: password)
+            currentUsername = user.username
             phase = .ready
             await refreshCatalog()
         } catch {
@@ -87,11 +67,13 @@ final class AppStore: ObservableObject {
     }
 
     func lockVault() {
-        VaultService.shared.clearSavedKey()
-        vaultKey = nil
+        Task {
+            await VaultService.shared.logout()
+        }
+        currentUsername = nil
         catalog = []
         seriesCache.removeAll()
-        phase = vaultMeta != nil ? .locked : .bootstrapping
+        phase = .locked
     }
 
     func refreshCatalog() async {
@@ -100,11 +82,13 @@ final class AppStore: ObservableObject {
         defer { isLoadingCatalog = false }
 
         do {
-            if vaultMeta == nil {
-                vaultMeta = await VaultService.shared.fetchMeta(force: true)
-            }
-            let items = try await VaultService.shared.fetchCatalog(meta: vaultMeta, key: vaultKey)
+            let items = try await VaultService.shared.fetchCatalogAPI()
             catalog = items
+        } catch VaultError.unauthorized {
+            VaultService.shared.clearSession()
+            currentUsername = nil
+            unlockError = "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."
+            phase = .locked
         } catch {
             if catalog.isEmpty {
                 catalogError = error.localizedDescription
@@ -122,9 +106,17 @@ final class AppStore: ObservableObject {
 
     func loadSeries(slug: String) async throws -> SeriesDetail {
         if let cached = seriesCache[slug] { return cached }
-        let detail = try await VaultService.shared.fetchSeries(slug: slug, meta: vaultMeta, key: vaultKey)
-        seriesCache[slug] = detail
-        return detail
+        do {
+            let detail = try await VaultService.shared.fetchSeriesAPI(slug: slug)
+            seriesCache[slug] = detail
+            return detail
+        } catch VaultError.unauthorized {
+            VaultService.shared.clearSession()
+            currentUsername = nil
+            unlockError = "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."
+            phase = .locked
+            throw VaultError.unauthorized
+        }
     }
 
     // MARK: - Filtering & Sorting
