@@ -157,7 +157,27 @@ final class VaultService {
         guard status == 200 else {
             throw VaultError.network("Không tải được thông tin phim (mã \(status)).")
         }
-        return try JSONDecoder().decode(SeriesDetail.self, from: data)
+        do {
+            let direct = try JSONDecoder().decode(SeriesDetail.self, from: data)
+            if !direct.slug.isEmpty || !direct.episodes.isEmpty {
+                return direct
+            }
+            if let wrapped = try? JSONDecoder().decode(SeriesAPIWrapper.self, from: data),
+               let s = wrapped.series {
+                return s
+            }
+            return direct
+        } catch {
+            if let wrapped = try? JSONDecoder().decode(SeriesAPIWrapper.self, from: data),
+               let s = wrapped.series {
+                return s
+            }
+            throw VaultError.network("Lỗi đọc dữ liệu phim: \(error.localizedDescription)")
+        }
+    }
+
+    private struct SeriesAPIWrapper: Decodable {
+        let series: SeriesDetail?
     }
 
     func fetchPlayURL(slug: String, episode: Int, serverNumber: Int) async throws -> URL {

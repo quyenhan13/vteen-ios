@@ -64,6 +64,43 @@ struct VaultMeta: Codable {
     }
 }
 
+// MARK: - Flexible decoding helpers
+
+private extension KeyedDecodingContainer {
+    func decodeFlexibleInt(forKey key: Key) -> Int? {
+        if let v = try? decodeIfPresent(Int.self, forKey: key) { return v }
+        if let d = try? decodeIfPresent(Double.self, forKey: key) { return Int(d) }
+        if let s = try? decodeIfPresent(String.self, forKey: key) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let v = Int(trimmed) { return v }
+            if let d = Double(trimmed) { return Int(d) }
+        }
+        return nil
+    }
+
+    func decodeFlexibleDouble(forKey key: Key) -> Double? {
+        if let v = try? decodeIfPresent(Double.self, forKey: key) { return v }
+        if let i = try? decodeIfPresent(Int.self, forKey: key) { return Double(i) }
+        if let s = try? decodeIfPresent(String.self, forKey: key) {
+            return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    func decodeFlexibleBool(forKey key: Key) -> Bool? {
+        if let b = try? decodeIfPresent(Bool.self, forKey: key) { return b }
+        if let i = try? decodeIfPresent(Int.self, forKey: key) { return i != 0 }
+        if let s = try? decodeIfPresent(String.self, forKey: key) {
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "1", "true", "yes": return true
+            case "0", "false", "no", "": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+}
+
 // MARK: - Catalog & Series
 
 struct MovieItem: Codable, Identifiable, Equatable, Hashable {
@@ -87,6 +124,48 @@ struct MovieItem: Codable, Identifiable, Equatable, Hashable {
         case totalEps = "total_eps"
         case latestEp = "latest_ep"
         case updatedAt = "updated_at"
+    }
+
+    init(
+        slug: String,
+        displayName: String,
+        poster: String?,
+        type: String?,
+        genre: String?,
+        year: Int?,
+        rating: Double?,
+        popularity: Double?,
+        totalEps: Int?,
+        latestEp: Int?,
+        updatedAt: String?
+    ) {
+        self.slug = slug
+        self.displayName = displayName
+        self.poster = poster
+        self.type = type
+        self.genre = genre
+        self.year = year
+        self.rating = rating
+        self.popularity = popularity
+        self.totalEps = totalEps
+        self.latestEp = latestEp
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let slug = (try? c.decode(String.self, forKey: .slug)) ?? ""
+        self.slug = slug
+        self.displayName = (try? c.decodeIfPresent(String.self, forKey: .displayName)) ?? slug
+        self.poster = try? c.decodeIfPresent(String.self, forKey: .poster)
+        self.type = try? c.decodeIfPresent(String.self, forKey: .type)
+        self.genre = try? c.decodeIfPresent(String.self, forKey: .genre)
+        self.year = c.decodeFlexibleInt(forKey: .year)
+        self.rating = c.decodeFlexibleDouble(forKey: .rating)
+        self.popularity = c.decodeFlexibleDouble(forKey: .popularity)
+        self.totalEps = c.decodeFlexibleInt(forKey: .totalEps)
+        self.latestEp = c.decodeFlexibleInt(forKey: .latestEp)
+        self.updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 
     var resolvedPosterURL: URL? {
@@ -129,7 +208,33 @@ struct SeriesDetail: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case slug, poster, type, description, episodes
         case seriesName = "series_name"
+        case displayName = "display_name"
         case updatedAt = "updated_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let slug = (try? c.decode(String.self, forKey: .slug)) ?? ""
+        self.slug = slug
+        self.seriesName = (try? c.decodeIfPresent(String.self, forKey: .seriesName))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .displayName))
+            ?? slug
+        self.poster = try? c.decodeIfPresent(String.self, forKey: .poster)
+        self.type = try? c.decodeIfPresent(String.self, forKey: .type)
+        self.description = try? c.decodeIfPresent(String.self, forKey: .description)
+        self.updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
+        self.episodes = (try? c.decodeIfPresent([Episode].self, forKey: .episodes)) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(slug, forKey: .slug)
+        try c.encode(seriesName, forKey: .seriesName)
+        try c.encodeIfPresent(poster, forKey: .poster)
+        try c.encodeIfPresent(type, forKey: .type)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try c.encode(episodes, forKey: .episodes)
     }
 
     var resolvedPosterURL: URL? {
@@ -160,6 +265,20 @@ struct Episode: Codable, Identifiable, Equatable, Hashable {
         case hasSV2 = "has_sv2"
         case sv1Label = "sv1_label"
         case sv2Label = "sv2_label"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let epNum = c.decodeFlexibleInt(forKey: .episode) ?? 1
+        self.episode = epNum
+        self.id = c.decodeFlexibleInt(forKey: .id) ?? epNum
+        self.title = try? c.decodeIfPresent(String.self, forKey: .title)
+        self.embedLink = try? c.decodeIfPresent(String.self, forKey: .embedLink)
+        self.embedLink2 = try? c.decodeIfPresent(String.self, forKey: .embedLink2)
+        self.hasSV1 = c.decodeFlexibleBool(forKey: .hasSV1)
+        self.hasSV2 = c.decodeFlexibleBool(forKey: .hasSV2)
+        self.sv1Label = try? c.decodeIfPresent(String.self, forKey: .sv1Label)
+        self.sv2Label = try? c.decodeIfPresent(String.self, forKey: .sv2Label)
     }
 
     var displayTitle: String {
