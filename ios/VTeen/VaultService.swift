@@ -160,6 +160,30 @@ final class VaultService {
         return try JSONDecoder().decode(SeriesDetail.self, from: data)
     }
 
+    func fetchPlayURL(slug: String, episode: Int, serverNumber: Int) async throws -> URL {
+        let encodedSlug = slug.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? slug
+        let sv = serverNumber == 2 ? 2 : 1
+        let (data, status) = try await apiRequest(
+            path: "/api/play?slug=\(encodedSlug)&ep=\(max(episode, 1))&sv=\(sv)",
+            method: "GET",
+            body: nil,
+            includeAuth: true
+        )
+        if status == 401 {
+            throw VaultError.unauthorized
+        }
+        if status == 429 {
+            throw VaultError.network("Bạn chuyển tập quá nhanh. Chờ vài giây rồi thử lại.")
+        }
+        guard let parsed = try? JSONDecoder().decode(PlayAPIResponse.self, from: data) else {
+            throw VaultError.corruptedPayload
+        }
+        guard status == 200, let raw = parsed.url, let normalized = URLNormalizer.streamURL(from: raw) else {
+            throw VaultError.network(parsed.error ?? "Chưa có link phim trên server này.")
+        }
+        return normalized
+    }
+
     // MARK: - HTTP Failover Helper
 
     private func apiRequest(

@@ -203,7 +203,7 @@ struct MovieDetailView: View {
                 LazyVGrid(columns: episodeColumns, spacing: 10) {
                     ForEach(d.sortedEpisodes) { ep in
                         let isCurrent = currentEpNum == ep.episode
-                        let hasLinks = !ep.servers.isEmpty
+                        let hasLinks = ep.hasAnyServer
 
                         Button {
                             store.play(series: d, episode: ep, serverIndex: 0)
@@ -213,7 +213,7 @@ struct MovieDetailView: View {
                                     .font(.system(size: 13, weight: .bold))
                                     .foregroundColor(isCurrent ? .black : (hasLinks ? .white : Theme.tertiaryText))
 
-                                if let sv = ep.servers.first?.label {
+                                if let sv = ep.availableServerOptions.first?.label {
                                     Text(shortLabel(sv))
                                         .font(.system(size: 8.5, weight: .semibold))
                                         .foregroundColor(isCurrent ? .black.opacity(0.75) : Theme.secondaryText)

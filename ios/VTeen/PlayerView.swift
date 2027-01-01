@@ -33,6 +33,12 @@ struct PlayerView: View {
     @State private var lastPersistedTime: Double = 0
     @State private var autoFallbackUsed = false
 
+    // Resolved stream URLs from /api/play (cached per episode+server to avoid 429)
+    @State private var resolvedServer: StreamServer?
+    @State private var resolvedCache: [String: StreamServer] = [:]
+    @State private var isResolvingStream = false
+    @State private var resolveError: String?
+
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     init(request: PlaybackRequest) {
@@ -49,14 +55,18 @@ struct PlayerView: View {
         sortedEpisodes.firstIndex { $0.id == currentEpisode.id }
     }
 
-    private var servers: [StreamServer] {
-        currentEpisode.servers
+    private var serverOptions: [ServerOption] {
+        currentEpisode.availableServerOptions
+    }
+
+    private var activeOption: ServerOption? {
+        guard !serverOptions.isEmpty else { return nil }
+        let idx = min(max(serverIndex, 0), serverOptions.count - 1)
+        return serverOptions[idx]
     }
 
     private var activeServer: StreamServer? {
-        guard !servers.isEmpty else { return nil }
-        let idx = min(max(serverIndex, 0), servers.count - 1)
-        return servers[idx]
+        resolvedServer
     }
 
     var body: some View {
@@ -66,14 +76,29 @@ struct PlayerView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                if let server = activeServer {
+                if isResolvingStream {
+                    VStack(spacing: 14) {
+                        ProgressView()
+                            .scaleEffect(1.3)
+                            .tint(Theme.cyan)
+                        Text("Đang lấy link phát...")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Theme.secondaryText)
+                    }
+                } else if let server = activeServer {
                     if server.isDirectVideo {
                         directVideoLayer(geo: geo, isLandscape: isLandscape)
                     } else {
                         embedFallbackLayer(server: server, isLandscape: isLandscape)
                     }
-                } else {
+                } else if let err = resolveError {
+                    errorBanner(err)
+                } else if serverOptions.isEmpty {
                     emptySourceState
+                } else {
+                    ProgressView()
+                        .scaleEffect(1.3)
+                        .tint(Theme.cyan)
                 }
             }
         }
@@ -209,21 +234,21 @@ struct PlayerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // Server switcher
-            if servers.count > 1 {
+            if serverOptions.count > 1 {
                 Menu {
-                    ForEach(Array(servers.enumerated()), id: \.offset) { idx, srv in
+                    ForEach(Array(serverOptions.enumerated()), id: \.offset) { idx, opt in
                         Button {
                             switchServer(to: idx)
                         } label: {
                             if idx == serverIndex {
-                                Label(srv.label, systemImage: "checkmark")
+                                Label(opt.label, systemImage: "checkmark")
                             } else {
-                                Text(srv.label)
+                                Text(opt.label)
                             }
                         }
                     }
                 } label: {
-                    pillButton(icon: "server.rack", title: compactServerLabel(activeServer?.label ?? "SV"))
+                    pillButton(icon: "server.rack", title: compactServerLabel(activeOption?.label ?? "SV"))
                 }
             }
 
@@ -466,11 +491,11 @@ struct PlayerView: View {
                         .foregroundColor(Theme.cyan)
                 }
                 Spacer()
-                if servers.count > 1 {
+                if serverOptions.count > 1 {
                     Menu {
-                        ForEach(Array(servers.enumerated()), id: \.offset) { idx, srv in
+                        ForEach(Array(serverOptions.enumerated()), id: \.offset) { idx, opt in
                             Button { switchServer(to: idx) } label: {
-                                if idx == serverIndex { Label(srv.label, systemImage: "checkmark") } else { Text(srv.label) }
+                                if idx == serverIndex { Label(opt.label, systemImage: "checkmark") } else { Text(opt.label) }
                             }
                         }
                     } label: {
@@ -581,9 +606,9 @@ struct PlayerView: View {
                 .padding(.horizontal, 24)
 
             HStack(spacing: 12) {
-                if servers.count > 1 {
+                if serverOptions.count > 1 {
                     Button {
-                        switchServer(to: (serverIndex + 1) % servers.count)
+                        switchServer(to: (serverIndex + 1) % serverOptions.count)
                     } label: {
                         Text("Đổi Server")
                             .font(.system(size: 13, weight: .bold))
@@ -603,6 +628,16 @@ struct PlayerView: View {
                         .padding(.vertical, 9)
                         .background(Color.white.opacity(0.18), in: Capsule())
                 }
+                Button {
+                    dismiss()
+                } label: {
+                    Text("Đóng")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.1), in: Capsule())
+                }
             }
         }
         .padding(22)
@@ -613,9 +648,9 @@ struct PlayerView: View {
 
     private func configureEngineCallbacks() {
         engine.onItemFailed = { [self] in
-            if !autoFallbackUsed && servers.count > 1 {
+            if !autoFallbackUsed && serverOptions.count > 1 {
                 autoFallbackUsed = true
-                let nextIdx = (serverIndex + 1) % servers.count
+                let nextIdx = (serverIndex + 1) % serverOptions.count
                 serverIndex = nextIdx
                 loadActiveServer(resumeAt: engine.currentTime)
             }
@@ -630,7 +665,63 @@ struct PlayerView: View {
     }
 
     private func loadActiveServer(resumeAt: Double) {
-        guard let server = activeServer else { return }
+        resolveError = nil
+        guard let option = activeOption else {
+            resolvedServer = nil
+            engine.stop()
+            return
+        }
+
+        let cacheKey = "\(currentEpisode.episode)-\(option.number)"
+        if let cached = resolvedCache[cacheKey] {
+            applyResolvedServer(cached, resumeAt: resumeAt)
+            return
+        }
+
+        if let direct = option.directURL {
+            let srv = StreamServer(id: option.number, label: option.label, url: direct)
+            resolvedCache[cacheKey] = srv
+            applyResolvedServer(srv, resumeAt: resumeAt)
+            return
+        }
+
+        isResolvingStream = true
+        let slug = request.series.slug
+        let epNum = currentEpisode.episode
+        let svNum = option.number
+        let label = option.label
+
+        Task {
+            do {
+                let url = try await VaultService.shared.fetchPlayURL(
+                    slug: slug,
+                    episode: epNum,
+                    serverNumber: svNum
+                )
+                let srv = StreamServer(id: svNum, label: label, url: url)
+                await MainActor.run {
+                    self.resolvedCache[cacheKey] = srv
+                    self.isResolvingStream = false
+                    self.applyResolvedServer(srv, resumeAt: resumeAt)
+                }
+            } catch VaultError.unauthorized {
+                await MainActor.run {
+                    self.isResolvingStream = false
+                    self.dismiss()
+                    self.store.lockVault()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isResolvingStream = false
+                    self.resolvedServer = nil
+                    self.resolveError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func applyResolvedServer(_ server: StreamServer, resumeAt: Double) {
+        resolvedServer = server
         if server.isDirectVideo {
             engine.load(url: server.url, resumeAt: resumeAt)
         } else {

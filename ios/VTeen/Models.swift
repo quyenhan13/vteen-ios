@@ -30,6 +30,19 @@ struct CatalogAPIResponse: Codable {
     let items: [MovieItem]
 }
 
+struct PlayAPIResponse: Codable {
+    let ok: Bool?
+    let url: String?
+    let error: String?
+}
+
+struct ServerOption: Identifiable, Equatable, Hashable {
+    var id: Int { number }
+    let number: Int // 1 or 2
+    let label: String
+    let directURL: URL?
+}
+
 // MARK: - Vault
 
 struct VaultMeta: Codable {
@@ -134,6 +147,8 @@ struct Episode: Codable, Identifiable, Equatable, Hashable {
     let title: String?
     let embedLink: String?
     let embedLink2: String?
+    let hasSV1: Bool?
+    let hasSV2: Bool?
     let sv1Label: String?
     let sv2Label: String?
 
@@ -141,6 +156,8 @@ struct Episode: Codable, Identifiable, Equatable, Hashable {
         case id, episode, title
         case embedLink = "embed_link"
         case embedLink2 = "embed_link_2"
+        case hasSV1 = "has_sv1"
+        case hasSV2 = "has_sv2"
         case sv1Label = "sv1_label"
         case sv2Label = "sv2_label"
     }
@@ -150,17 +167,34 @@ struct Episode: Codable, Identifiable, Equatable, Hashable {
         return t.isEmpty ? "Tập \(episode)" : t
     }
 
-    var servers: [StreamServer] {
-        var list: [StreamServer] = []
-        if let u1 = URLNormalizer.streamURL(from: embedLink) {
-            let label = nonEmpty(sv1Label) ?? "Server 1"
-            list.append(StreamServer(id: 0, label: label, url: u1))
+    var availableServerOptions: [ServerOption] {
+        var list: [ServerOption] = []
+        let u1 = URLNormalizer.streamURL(from: embedLink)
+        let u2 = URLNormalizer.streamURL(from: embedLink2)
+        let sv1Available = (hasSV1 == true) || u1 != nil
+        let sv2Available = (hasSV2 == true) || u2 != nil
+
+        let label1 = nonEmpty(sv1Label) ?? "VIETSUB"
+        if sv1Available {
+            list.append(ServerOption(number: 1, label: label1, directURL: u1))
         }
-        if let u2 = URLNormalizer.streamURL(from: embedLink2) {
-            let label = nonEmpty(sv2Label) ?? "Server 2"
-            list.append(StreamServer(id: 1, label: label, url: u2))
+        if sv2Available {
+            let fallback2 = (label1.uppercased().contains("THUY") || label1.uppercased().contains("LỒNG")) ? "VIETSUB" : "DỰ PHÒNG"
+            let label2 = nonEmpty(sv2Label) ?? fallback2
+            list.append(ServerOption(number: 2, label: label2, directURL: u2))
         }
         return list
+    }
+
+    var hasAnyServer: Bool {
+        !availableServerOptions.isEmpty
+    }
+
+    var servers: [StreamServer] {
+        availableServerOptions.compactMap { opt in
+            guard let url = opt.directURL else { return nil }
+            return StreamServer(id: opt.number, label: opt.label, url: url)
+        }
     }
 
     private func nonEmpty(_ value: String?) -> String? {
